@@ -292,7 +292,9 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
     </ul>
 
     <h2><span class="d"></span>Every sample is labelled with its wire format</h2>
-    <p>Choosing a sample is choosing a format, so every place a sample is offered shows its format, detected offline: JSON, XML, CEF, LEEF, key=value, CSV/TSV/PSV with the column count, syslog or free text, or <b>mixed</b>. The label reports structure, not transport (<code>JSON (syslog-framed)</code>, <code>PSV (6 cols, syslog-framed)</code>); Check Point's <code>time=…|hostname=…</code> reads as key=value. A column count is claimed only when at least 70% of lines split into the same number of fields. For a multi-format source the wizard adopts the loaded sample's variant, says which it recognised, and says so when the events match none or two of them.</p>
+    <p>Choosing a sample is choosing a format, so every place a sample is offered shows its format, detected offline: JSON, XML, CEF, LEEF, key=value, CSV/TSV/PSV with the column count, syslog or free text, or <b>mixed</b>. The label reports structure, not transport (<code>JSON (syslog-framed)</code>, <code>PSV (6 cols, syslog-framed)</code>); Check Point's <code>time=…|hostname=…</code> reads as key=value, and a JSON object followed by a <code>Name{k="v", …}</code> trailer still reads as JSON. A source with no parser of its own whose sample is framed JSON gets a built-in extraction (frame regex, JSON Parser, field names Cribl can't address cleaned to <code>_</code>, trailer as key=value) that competes with the AI parse. A column count is claimed only when at least 70% of lines split into the same number of fields. For a multi-format source the wizard adopts the loaded sample's variant, says which it recognised, and says so when the events match none or two of them.</p>
+
+    <p><b>Parquet Lake and your own samples.</b> A demo's Lake dataset is stored as Parquet once any extracted format is in play, so extracted fields become typed columns rather than a JSON blob. A demo can use your own sample instead of the reference one (sample tier <code>user</code>); Lakehouse as a demo destination is deferred to spec 296b. No scoring changes.</p>
 
     <h2><span class="d"></span>Thin real samples are extended at the moment of use</h2>
     <p><b>${S.vendorSamples - S.vendorAtFloor} of ${S.vendorSamples}</b> harvested sources have fewer than ${SAMPLE_EXTEND_FLOOR} events. Stores keep only real lines; when a build needs more, the app tops the sample up towards ${SAMPLE_EXTEND_TARGET} events:</p>
@@ -374,6 +376,8 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
       <li><b>Computed once per pack.</b> Extraction is resolved once per class (mapped-schema, raw/JSON) and reused by every pipeline of that class. A pack stores one sample per sourcetype. Passthrough skips extraction.</li>
     </ul>
 
+    <p><b>Extraction complexity and reliability.</b> The complexity score counts how hard a sample is to parse: its <b>segments</b> (layered framing, payload and trailers), the <b>formats</b> they use, the <b>nested fields</b> inside them, <b>unsafe</b> keys that need a serde rather than a regex, <b>volatile</b> keys whose names or order change between events, and how far the events <b>agree</b> on one shape. Those terms roll up to a level: <b>simple</b> (one segment, one format, few nested fields), <b>compound</b> (several layers or nested fields), or <b>complex</b> (many layers and formats, unsafe or volatile keys, weak agreement). Each parse method has a reliability grade: a <b>reliable</b> method is a serde or parser for the format (serde-json, serde-kvp, cef-parser, xml-code); a <b>positional</b> method reads by position (syslog and prefix framing, CSV/TSV/PSV columns, plain text); a <b>fragile</b> method is a regex that names keys (regex-keyed), which breaks when a key is reordered or missing. The probe measures this: if shuffling the key order loses more than 10% of values, a regex-keyed segment is graded fragile; otherwise it is graded positional. Among candidates scoring <b>70 or more</b>, the <b>most reliable</b> one is deployed, even when a fragile candidate scored higher. Once a candidate that is not fragile reaches the satisfied bar, a later candidate is only tried when it is more reliable, so a same-grade candidate never displaces it on score alone (the candidate order still puts canonical-name parsers first for mapped schemas). Reliability never changes a score: the score is still value coverage, and the reliability grade is shown beside it on the stage card.</p>
+
     <h3>Mapping candidates</h3>
     <div class="flow">
       <div class="step"><div class="rank">1st</div><div class="nm">🏆 Golden</div><div class="ds">A stored mapping for this <code>sourcetype::format</code>.</div></div>
@@ -397,6 +401,9 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
     <h3>Where the AI runs</h3>
     <p>Standalone, AI calls go through the app's backend with no per-call limit. <b>Inside Cribl they run in the browser</b> through the platform's fetch proxy, which <b>cancels any request not answered within 30 seconds</b>. Long work is therefore split: sample generation runs in small batches, a timed-out batch is retried smaller, and earlier results are kept.</p>
     <div class="note"><b>Reasoning models.</b> On Gemini 2.5+ and Claude extended-thinking models the token limit covers thinking and answer, so a model can spend it all and return nothing. The app sets a low thinking level and adds answer room; a <b>flash / fast</b> model is still the better choice for this structured work.</div>
+
+    <h3>Reference parsers for an unknown sourcetype</h3>
+    <p><b>Reference parsers</b> are verified extraction pipelines taken from structurally similar bundled sources. For a sourcetype with no golden or built-in parser, the app can show the model a few of them as examples of how a parse is written for that wire shape, so it adapts a working pattern instead of starting from nothing. They never change a score: every reference is still measured by value coverage on your own sample, exactly like any other candidate. Only public bundled goldens are used, never a customer's pipeline or a shared pool entry. The setting is under <b>Settings → Quality</b> and is <b>off by default</b>.</p>
 
     <h3>Improve an existing pipeline</h3>
     <p>Improve scores the deployed pipeline on its sample (the <i>before</i>), generates candidate rewrites, scores each the same way, and adopts a candidate that scores at least as well (ties are accepted, <code>&gt;=</code>); otherwise the original is kept. The <b>Improvement Complete</b> screen offers <b>Download report</b>, in the same report format as a build.</p>
@@ -456,6 +463,7 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
 
     <h2><span class="d"></span>Build pack flow and post-processing</h2>
     <ul>
+      <li><b>Build pack flow steps:</b> Source, then Flow, then Build, then Results. The worker group is chosen last, under <b>Deploy to, on the Flow screen</b>, and is pre-filled from your last deploy target when one is remembered.</li>
       <li><b>The main pack is built like Create new pack</b>, with full-fidelity OCSF. When OCSF is a destination, <b>one post-processing pack per output format</b> is built in the same run (<code>&lt;name&gt;-&lt;format&gt;</code>). Each output is <b>Full copy</b> (mapping only, no optimisation lookups) or <b>Optimize by category</b> (adds the qualified OCSF optimisation rules). Post-processing packs are curated deterministic transforms and are not quality-scored.</li>
       <li>Each post-processing pack is sampled from the <b>main OCSF pipeline's own output</b>, every field kept; only if that preview is empty does it fall back to the curated OCSF sample (and the log says so).</li>
       <li><b>OCSF → any format.</b> OCSF's nested objects are aliased to canonical names once and handed to each destination's own <code>canonicalMap</code>. Every specific CIM data model, ASIM schema and Chronicle class is a target, as is Sentinel CommonSecurityLog. Attributes with a destination field land in it (75–99% of OCSF values in measurements); the rest goes to the leftover container (<code>AdditionalExtensions</code>, <code>AdditionalFields</code>, <code>additional_fields</code>, extra CIM keys) as flat dot paths. Chronicle has no leftover container.</li>
@@ -558,6 +566,7 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
       <li><b>A carried copy never counts.</b> <code>_raw</code> and OCSF <code>raw_data</code> are excluded from the output side.</li>
       <li><b>Covered elsewhere.</b> A value is only lost if it reaches <b>no</b> output event.</li>
     </ul>
+    <p>The <b>Sample values</b> panel, under 2 · Extraction in the Extraction inspector, lists each sample value with the fields it reached, or the reason it was lost, plus the sanitizer's renamed and dropped lists. Its counts match the extraction value-coverage score: the same values, the same denominator. For framed JSON, keys and frame tokens are counted as values too, so they show up as lost rows.</p>
 
     <h2><span class="d"></span>Score bands</h2>
     <div class="bands">
@@ -601,6 +610,7 @@ export const SCORING_DOC_HTML = `<!DOCTYPE html>
       <li>The other caps run in one engine (<code>auditSchemaConformance</code>) on the authoritative score: repair, post-processing and <code>/pack-quality-check</code>. The staged builder's stage cards apply the CEF gate but not yet the CIM/ASIM, ECS, Chronicle and SecOps caps.</li>
       <li>XSIAM accepted-timestamp formats are reported, never capped; a clause that cannot be checked is reported, not counted.</li>
     </ul>
+    <p><b>Splunk TA card.</b> A destination built from your own Splunk add-on (the <b>FROM YOUR TA</b> card) is graded by <code>capSplunkTa</code>, which can only lower a score. The score is capped at the share of sample events your TA's props and transforms actually agree on. If the TA extracts nothing from this sample, the card says <i>TA extracts nothing from this sample</i> and the agreeing share is zero. The cap is inert while <code>_raw</code> is unchanged, because Splunk then parses the original event at search time with the TA installed. The build's stage cards show this raw copy as N/A; after the deploy the live pipeline is scored once with your TA (score only, never repaired), and the build log shows what the TA cap did.</p>
 
     <h2><span class="d"></span>Reliability rules</h2>
     <ul>

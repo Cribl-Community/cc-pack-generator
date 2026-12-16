@@ -1,3 +1,22 @@
+import { LITE } from './build-flavor';
+
+/**
+ * Features 360 Workbench Lite (free license tier) shows greyed out instead of running: they need
+ * an app proxy to a host outside Cribl, or a Backend Function, and that tier allows neither.
+ */
+export type LiteFeature = 'goatpedia' | 'batch' | 'logo' | 'goldens';
+export const LITE_OFF_TITLE = 'Not available on the free license tier';
+export const LITE_OFF_REASON: Record<LiteFeature, string> = {
+  goatpedia: 'The Goatpedia library is read from its public website, and the free license tier allows no app connections outside Cribl. Open https://wvdlinde-cribl.github.io/goatpedia/ in your browser instead.',
+  batch: 'Building many packs runs in a Cribl background function, which the free license tier does not include. Build the packs one at a time instead.',
+  logo: 'Logo search reads Wikidata, and the free license tier allows no app connections outside Cribl. Upload the logo as an image instead.',
+  goldens: 'The shared golden pool lives on GitHub, and the free license tier allows no app connections outside Cribl. The goldens bundled with this version still work.',
+};
+/** The message for a Lite-off feature, or null when the feature is on (every non-Lite build). */
+export function liteOffReason(feature: LiteFeature | undefined, lite: boolean = LITE): string | null {
+  return lite && feature ? `${LITE_OFF_TITLE}. ${LITE_OFF_REASON[feature]}` : null;
+}
+
 // The wizard's modes and step sequences, in one place: the left rail, the home
 // cards and the step pills all read from here, so a mode's pills can never
 // disagree with the screens it actually walks through. Pure data, no React.
@@ -56,6 +75,8 @@ export interface RailJourneyAction {
   /** A few words under the label on the home card; omitted where the label says it all. */
   hint?: string;
   action: RailAction;
+  /** Shown greyed out in 360 Workbench Lite: the free license tier cannot run it. */
+  liteOff?: LiteFeature;
 }
 
 export interface RailJourney {
@@ -74,12 +95,12 @@ export interface RailJourney {
  */
 export const RAIL_JOURNEYS: RailJourney[] = [
   { id: 'learn', name: 'Learn a source', example: 'What does a Palo Alto TRAFFIC log contain?', icon: '🐐', actions: [
-    { id: 'lookup', label: 'Look up a source', hint: 'How it works, its logs, sample events', action: { kind: 'mode', mode: 'goatpedia' } },
+    { id: 'lookup', label: 'Look up a source', hint: 'How it works, its logs, sample events', action: { kind: 'mode', mode: 'goatpedia' }, liteOff: 'goatpedia' },
     { id: 'anonymize', label: 'Anonymize my sample', hint: 'Strip secrets before you share it', action: { kind: 'tool', area: 'samples', tab: 'sanitize' } },
   ] },
   { id: 'build', name: 'Build packs', example: 'Send FortiGate logs to Splunk CIM and Sentinel.', icon: '⇶', actions: [
     { id: 'one', label: 'Build a pack', hint: 'One source, one or more destinations', action: { kind: 'mode', mode: 'flow' } },
-    { id: 'many', label: 'Build many packs', hint: 'From a CSV or JSON list', action: { kind: 'mode', mode: 'batch' } },
+    { id: 'many', label: 'Build many packs', hint: 'From a CSV or JSON list', action: { kind: 'mode', mode: 'batch' }, liteOff: 'batch' },
   ] },
   { id: 'improve', name: 'Improve a pack', example: 'My Okta pack scores 64. Make it better.', icon: '↗', actions: [
     { id: 'score', label: "Raise a pack's score", hint: 'Repair what is lost', action: { kind: 'mode', mode: 'add-pipeline', improve: 'optimize' } },
@@ -97,10 +118,10 @@ export const RAIL_JOURNEYS: RailJourney[] = [
  * the actions live in the cards and the menu). Architect and Demo belong to
  * Draw & demo, so they hide when Settings › Menu has whiteboards off.
  */
-export interface HeroStep { id: string; label: string; icon: string; whiteboard?: boolean }
+export interface HeroStep { id: string; label: string; icon: string; whiteboard?: boolean; liteOff?: LiteFeature }
 export const HERO_FLOW: HeroStep[] = [
   { id: 'architect', label: 'Architect', icon: '⬡', whiteboard: true },
-  { id: 'goatpedia', label: 'Goatpedia', icon: '🐐' },
+  { id: 'goatpedia', label: 'Goatpedia', icon: '🐐', liteOff: 'goatpedia' },
   { id: 'sanitize', label: 'Sanitize', icon: '🛡' },
   { id: 'build', label: 'Build', icon: '⇶' },
   { id: 'demo', label: 'Demo', icon: '▶', whiteboard: true },
@@ -112,6 +133,8 @@ export interface WizardStepContext {
   batchBackground: boolean;
   /** Demo: the clean-up path (scan → remove) instead of create. */
   demoCleanup: boolean;
+  /** Build pack flow: "Optimize, but stay parser-safe" is on → the "What reads this data?" step. */
+  usageReads?: boolean;
 }
 
 /** [step id, pill label]. Step ids are App.tsx's `Step` values. */
@@ -124,8 +147,10 @@ export function wizardSteps(mode: WizardMode, ctx: WizardStepContext): WizardSte
         ['experiment-setup', 'Build plan'], ['experiment-running', 'Build'], ['experiment-done', 'Results']];
     case 'flow':
       // No Name step (the pack is named on the Flow screen) and no Review step
-      // (the Build screen opens with a short summary).
-      return [['select-group', 'Group'], ['source', 'Source'], ['destination', 'Flow'],
+      // (the Build screen opens with a short summary). No Group step either: the
+      // deploy target is chosen last, on the Flow screen (spec 362).
+      return [['source', 'Source'], ['destination', 'Flow'],
+        ...(ctx.usageReads ? [['usage-reads', 'What reads this data?'] as const] : []),
         ['experiment-running', 'Build'], ['experiment-done', 'Results']];
     case 'add-pipeline':
       if (ctx.addImproveAction === 'optimize') {
@@ -149,6 +174,24 @@ export function wizardSteps(mode: WizardMode, ctx: WizardStepContext): WizardSte
       return [['select-group', 'Group'], ['name', 'Name'], ['pp-formats', 'Formats'], ['deploying', 'Deploy'], ['done', 'Done']];
     case 'goatpedia':
       return [];
+  }
+}
+
+/**
+ * The step a mode opens on (startMode). Build pack flow opens on Source: its
+ * deploy target is picked last. Every other mode keeps its own first screen.
+ */
+export function firstStep(mode: WizardMode): string {
+  switch (mode) {
+    case 'flow': return 'source';
+    case 'batch': return 'batch-upload';
+    case 'demo': return 'demo-group';
+    case 'goatpedia': return 'goatpedia';
+    case 'add-pipeline':
+    case 'experiment':
+    case 'post-process':
+    default:
+      return 'select-group';
   }
 }
 

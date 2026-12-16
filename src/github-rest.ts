@@ -58,6 +58,8 @@
  * working one.
  */
 
+import { LITE } from './build-flavor';
+
 const UA = 'pack-generator';
 /**
  * Parallel raw reads. raw.githubusercontent.com is a CDN but DOES throttle
@@ -311,6 +313,8 @@ interface RequestSpec {
  * runs on is the caller's decision and is never made here.
  */
 async function performRequest(o: RequestSpec): Promise<GhResponse> {
+  // Lite has no proxy to GitHub: answer "unreachable" without touching the network.
+  if (LITE) throw new GitHubUnreachable(0, 'GitHub is not available in 360 Workbench Lite (no outside connections).');
   const { url, accept, cacheable, spaced, method, label: path } = o;
   const charge = () => { if (o.metered) stats.paid++; else stats.public++; };
   const cacheKey = `${url} ${accept}`;

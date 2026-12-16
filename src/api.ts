@@ -44,7 +44,9 @@ import {
   type GoldenEvidence, type GoldenObservation, type GoldenWriteAction, type StoredGolden,
 } from './golden-trust';
 import { buildGoldenEvidence } from './golden-evidence';
-import { describeSampleProvenance, recordStoreSample, recordSyntheticLines } from './sample-provenance';
+import { aiValidationView, describeSampleProvenance, isDestinationTestEvent, recordStoreSample, recordSyntheticLines } from './sample-provenance';
+import { repairKeepingUsageOptimization, isUsageOptimizedPipeline } from './usage-repair';
+import { usageDeployParts } from './usage-pack';
 import type { SourceWireFormat } from './sample-format';
 import {
   driveQualityToCompletion,
@@ -60,7 +62,7 @@ import {
   measureAuthoritative, previewWithZeroOutputRetry, resolveSampleLines,
 } from './quality-measure';
 import { unquoteDatagenTimestamps, isDemoInputId, isDemoOutputId, demoSampleOwner, mergeDemoRouteTable, demoNsOfComment } from './demo-flow-ids';
-import { lakeDatasetBody } from './lake-dataset';
+import { lakeDatasetBody, type LakeStorageFormat } from './lake-dataset';
 import { readSourceSuggestion, type AiSourceSuggestion, type DemoFormatOption } from './discovery-ai';
 
 /**
@@ -168,6 +170,30 @@ export async function getPackPipeline(group: string, packId: string, pipelineId:
   return { id: item.id, conf: item.conf };
 }
 
+/** Why the iframe / Backend Function cannot read the TA back out of a deployed pack. */
+export const PACK_TA_NO_GRANT_REASON = 'Reading the Splunk TA back from a deployed pack needs the pack export '
+  + '(GET /m/*/packs/*/export), which this app is not granted in config/policies.yml; add the TA again.';
+
+/**
+ * Rebuild / upgrade of an existing pack: the files it keeps under
+ * `data/destination-formats/splunk-ta/<app-id>/` (feed them to `packTaToReuse`).
+ * Standalone reads them server-side from the pack export (`/api/pack-generator/pack-ta`).
+ * The iframe and Backend Function hold no grant for the export, so they answer
+ * `entries: null` with the reason and the user adds the TA as before — never an error.
+ */
+export async function readPackSplunkTa(group: string, packId: string): Promise<{ entries: { path: string; text: string }[] | null; reason?: string }> {
+  if (!group || !packId) return { entries: null, reason: 'No worker group or pack to read the TA from.' };
+  if (!shouldUseBackendProxy()) return { entries: null, reason: PACK_TA_NO_GRANT_REASON };
+  try {
+    const resp = await fetch(`/api/pack-generator/pack-ta?group=${encodeURIComponent(group)}&pack=${encodeURIComponent(packId.toLowerCase())}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return { entries: null, reason: data.error || `Reading the pack TA answered ${resp.status}` };
+    return { entries: Array.isArray(data.entries) ? data.entries : [] };
+  } catch (err) {
+    return { entries: null, reason: err instanceof Error ? err.message : 'Reading the pack TA failed' };
+  }
+}
+
 // --- Demo environment ------------------------------------------------------
 
 export interface WorkerHealth { total: number; healthy: number }
@@ -214,7 +240,8 @@ export function backgroundGroupBlockReason(
     + 'Select a group with at least one active worker.';
 }
 
-export interface LakeDataset { id: string; description: string }
+/** `format` = how the dataset stores events (Lake omits it on older datasets, which are JSON). */
+export interface LakeDataset { id: string; description: string; format?: LakeStorageFormat }
 
 export interface SearchDataset { id: string; description: string; type: string; provider: string; searchVersion: string }
 
@@ -242,7 +269,7 @@ export async function listLakeDatasets(): Promise<LakeDataset[]> {
   // Exclude Cribl's built-in datasets (default_* and cribl_*) from demo targets.
   return (data.items || [])
     .filter((d: any) => { const id = String(d.id || ''); return !id.startsWith('default_') && !id.startsWith('cribl_'); })
-    .map((d: any) => ({ id: d.id, description: d.description || '' }));
+    .map((d: any) => ({ id: d.id, description: d.description || '', format: datasetFormat(d) }));
 }
 
 export async function listSearchDatasets(): Promise<SearchDataset[]> {
@@ -362,26 +389,47 @@ export async function listOutputs(group: string): Promise<DemoOutput[]> {
 }
 
 // Ensure a cribl_lake output exists for a dataset (referenced by name via
-// destPath). Returns the output id to point demo routes at.
-export async function ensureLakeOutput(group: string, datasetId: string): Promise<string> {
+// destPath) in the dataset's storage format. Returns the output id to point demo routes at.
+// Reused only when destPath AND format match; our own demo_lake_<ds> with the wrong format is
+// PATCHed (it is ours, and the dataset decides); anyone else's mismatched output is left alone.
+export async function ensureLakeOutput(group: string, datasetId: string, format: LakeStorageFormat = 'json'): Promise<string> {
   if (shouldUseBackendProxy()) {
     const resp = await proxyFetch('/api/pack-generator/ensure-lake-output', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ group, datasetId }),
+      body: JSON.stringify({ group, datasetId, format }),
     });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Failed to ensure Lake output');
     return data.outputId;
   }
   const listData = await criblFetch<{ items: any[] }>(`/m/${group}/system/outputs`);
-  const existing = (listData.items || []).find((o: any) => o.type === 'cribl_lake' && o.destPath === datasetId);
+  const items = listData.items || [];
+  const existing = items.find((o: any) => o.type === 'cribl_lake' && o.destPath === datasetId && (o.format || 'json') === format);
   if (existing) return existing.id;
   const outputId = `demo_lake_${datasetId}`.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+  // The dataset's format; gzip only for JSON (Parquet compresses internally).
+  const formatFields: { format: LakeStorageFormat; compress?: 'gzip' } = format === 'json' ? { format, compress: 'gzip' } : { format };
+  const own = items.find((o: any) => o.id === outputId && o.type === 'cribl_lake');
+  if (own) {
+    const fixed = { ...own, destPath: datasetId, ...formatFields };
+    if (!('compress' in formatFields)) delete fixed.compress;
+    const ownPath = `/m/${group}/system/outputs/${encodeURIComponent(outputId)}`;
+    try {
+      await criblFetch(ownPath, { method: 'PATCH', body: JSON.stringify(fixed) });
+    } catch (err) {
+      // config/policies.yml (human-owned) does not grant PATCH on outputs yet: an install answers
+      // 403. Replace our own output with the granted DELETE + POST instead — same end state.
+      if (!/\((403|405)\)/.test(err instanceof Error ? err.message : '')) throw err;
+      await criblFetch(`/m/${group}/system/outputs/${encodeURIComponent(outputId)}`, { method: 'DELETE' });
+      await criblFetch(`/m/${group}/system/outputs`, { method: 'POST', body: JSON.stringify(fixed) });
+    }
+    return outputId;
+  }
   await criblFetch(`/m/${group}/system/outputs`, {
     method: 'POST',
     body: JSON.stringify({
-      id: outputId, type: 'cribl_lake', destPath: datasetId, format: 'json',
-      compress: 'gzip', awsAuthenticationMethod: 'auto', systemFields: ['cribl_pipe'],
+      id: outputId, type: 'cribl_lake', destPath: datasetId, ...formatFields,
+      awsAuthenticationMethod: 'auto', systemFields: ['cribl_pipe'],
     }),
   });
   return outputId;
@@ -392,7 +440,7 @@ const LAKE_DATASETS_PATH = '/products/lake/lakes/default/datasets';
 
 /** Every Lake dataset id (Cribl's own included) and every Search dataset id —
  *  what a new demo dataset id is checked against (src/lake-dataset.ts). */
-export async function listLakeAndSearchDatasetIds(): Promise<{ lakeIds: string[]; searchIds: string[]; deletingIds: string[] }> {
+export async function listLakeAndSearchDatasetIds(): Promise<{ lakeIds: string[]; searchIds: string[]; deletingIds: string[]; parquetIds?: string[] }> {
   if (shouldUseBackendProxy()) {
     const resp = await proxyFetch('/api/pack-generator/lake-dataset-ids');
     const data = await resp.json();
@@ -406,32 +454,43 @@ export async function listLakeAndSearchDatasetIds(): Promise<{ lakeIds: string[]
     lakeIds: (lake.items || []).map((d: any) => String(d.id || '')).filter(Boolean),
     deletingIds: (lake.items || []).filter((d: any) => d.deletionStartedAt).map((d: any) => String(d.id || '')).filter(Boolean),
     searchIds: (search.items || []).map((d: any) => String(d.id || '')).filter(Boolean),
+    parquetIds: (lake.items || []).filter((d: any) => d.format === 'parquet').map((d: any) => String(d.id || '')).filter(Boolean),
   };
 }
 
-/** Create the dataset unless it exists — an existing one is reused, never changed. */
-export async function ensureLakeDataset(id: string, retentionPeriodInDays: number): Promise<{ id: string; created: boolean }> {
+/** A listed dataset's storage format; Lake omits it on older datasets, which are JSON. */
+function datasetFormat(d: any): LakeStorageFormat {
+  return d?.format === 'parquet' ? 'parquet' : 'json';
+}
+
+/** Create the dataset in `format` unless it exists — an existing one is reused, never changed,
+ *  and ITS format is returned (Lake cannot change it; the output must match it). */
+export async function ensureLakeDataset(id: string, retentionPeriodInDays: number, format: LakeStorageFormat = 'json'): Promise<{ id: string; created: boolean; format: LakeStorageFormat }> {
   if (shouldUseBackendProxy()) {
     const resp = await proxyFetch('/api/pack-generator/ensure-lake-dataset', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, retentionPeriodInDays }),
+      body: JSON.stringify({ id, retentionPeriodInDays, format }),
     });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Failed to create the Lake dataset');
-    return data;
+    return { id: data.id, created: data.created, format: datasetFormat(data) };
   }
   const lake = await criblFetch<{ items: any[] }>(LAKE_DATASETS_PATH);
   const existing = (lake.items || []).find((d: any) => d.id === id);
   if (existing?.deletionStartedAt) throw new Error(`Lake dataset ${id} is being deleted. Cribl can take several minutes to finish; pick another id to go on now.`);
-  if (existing) return { id, created: false };
+  if (existing) return { id, created: false, format: datasetFormat(existing) };
   try {
-    await criblFetch(LAKE_DATASETS_PATH, { method: 'POST', body: JSON.stringify(lakeDatasetBody(id, retentionPeriodInDays)) });
+    await criblFetch(LAKE_DATASETS_PATH, { method: 'POST', body: JSON.stringify(lakeDatasetBody(id, retentionPeriodInDays, format)) });
   } catch (err) {
-    // Created by another tab or run between the list and the POST: that is the dataset we want.
-    if (/\(409\)|already exists/i.test(err instanceof Error ? err.message : '')) return { id, created: false };
+    // Created by another tab or run between the list and the POST: that is the dataset we want,
+    // in whatever format it was created with.
+    if (/\(409\)|already exists/i.test(err instanceof Error ? err.message : '')) {
+      const again = await criblFetch<{ items: any[] }>(LAKE_DATASETS_PATH).catch(() => ({ items: [] as any[] }));
+      return { id, created: false, format: datasetFormat((again.items || []).find((d: any) => d.id === id)) };
+    }
     throw err;
   }
-  return { id, created: true };
+  return { id, created: true, format };
 }
 
 export async function deleteLakeDataset(id: string): Promise<void> {
@@ -949,6 +1008,7 @@ export async function deploy(payload: any, log: (msg: string) => void): Promise<
   // Before the first write (the raw .crbl upload below bypasses criblFetch): what was already
   // pending in the group stays out of this deploy's commit.
   await noteConfigWrite(workerGroup, packId);
+  const usage = usageDeployParts(payload);
 
 
   if (mode === 'new') {
@@ -964,6 +1024,7 @@ export async function deploy(payload: any, log: (msg: string) => void): Promise<
       sampleData: payload.sampleData,
       readme: payload.readme,
       breakerYml: payload.breakerYml,
+      extraFiles: [...(payload.taFiles || []), ...usage.extraFiles],
     });
 
     // One install at a time per app, old pack confirmed gone first — see src/pack-install.ts.
@@ -1007,15 +1068,15 @@ export async function deploy(payload: any, log: (msg: string) => void): Promise<
 
   // Push pipeline (PATCH updates what's in the .crbl; POST creates for add-pipeline mode)
   log('Pushing pipeline...');
-  const pipelinePayload = { id: pipelineId, conf: pipelineConf };
   // Both directions fall back to the other verb (Hard Rule 18 — mirrors the
   // standalone handler in deploy-api.mjs): the 3-stage builder may already have
   // created the pipeline while scoring its stages, so a create can conflict, and
   // a .crbl import may not have created it, so an update can 404. Either way the
   // row must not fail on a verb choice.
-  const writePipeline = async (createFirst: boolean) => {
-    const create = () => criblFetch(`/m/${workerGroup}/p/${packId}/pipelines`, { method: 'POST', body: JSON.stringify(pipelinePayload) });
-    const update = () => criblFetch(`/m/${workerGroup}/p/${packId}/pipelines/${pipelineId}`, { method: 'PATCH', body: JSON.stringify(pipelinePayload) });
+  const writePipeline = async (createFirst: boolean, id: string = pipelineId, conf: unknown = pipelineConf, pk: string = packId) => {
+    const body = JSON.stringify({ id, conf });
+    const create = () => criblFetch(`/m/${workerGroup}/p/${pk}/pipelines`, { method: 'POST', body });
+    const update = () => criblFetch(`/m/${workerGroup}/p/${pk}/pipelines/${id}`, { method: 'PATCH', body });
     try {
       await (createFirst ? create() : update());
     } catch {
@@ -1023,6 +1084,17 @@ export async function deploy(payload: any, log: (msg: string) => void): Promise<
     }
   };
   await writePipeline(mode === 'add-pipeline');
+  // `<base>_usage_optimized` beside it (spec 299), in every mode; the route PATCH validates
+  // pipeline ids, so wait until the leader lists it.
+  const lowPack = String(packId).toLowerCase();
+  for (const p of usage.extraPipelines) {
+    await writePipeline(mode === 'add-pipeline', p.id, p.conf, lowPack);
+    for (let i = 0; i < 10; i++) {
+      const got = await criblFetch<any>(`/m/${workerGroup}/p/${lowPack}/pipelines`).catch(() => null);
+      if ((got?.items || []).some((x: any) => x?.id === p.id)) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+  }
 
   // Update route
   log('Configuring route...');
@@ -1031,7 +1103,7 @@ export async function deploy(payload: any, log: (msg: string) => void): Promise<
     name: `${pipelineId} Route`,
     final: payload.routeFinal !== undefined ? payload.routeFinal : true,
     disabled: false,
-    pipeline: pipelineId,
+    pipeline: usage.routePipelineId,
     description: '',
     enableOutputExpression: false,
     filter: routeFilter || `sourcetype=='${sourcetype || 'unknown'}'`,
@@ -2089,14 +2161,17 @@ export interface AiParseFunctions {
   }>;
 }
 
-export async function aiParse(sourcetype: string, sampleSnippet: string, onProgress?: AiProgressCallback, model?: string, guidance?: string): Promise<AiParseFunctions | null> {
+export async function aiParse(sourcetype: string, sampleSnippet: string, onProgress?: AiProgressCallback, model?: string, guidance?: string, examples?: string): Promise<AiParseFunctions | null> {
+  // `examples` = reference parsers from structurally similar goldens (spec 295).
+  // They travel beside `guidance`, never merged into it: guidance is an
+  // instruction, references are evidence. Output is sanitized as before.
   if (shouldUseBackendProxy()) {
     onProgress?.('researching', `Analyzing ${sourcetype} log format...`);
     try {
       const resp = await proxyFetch('/api/pack-generator/ai-parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourcetype, sampleSnippet, model, guidance }),
+        body: JSON.stringify({ sourcetype, sampleSnippet, model, guidance, examples }),
       });
       if (!resp.ok) {
         onProgress?.('error', `parse backend returned HTTP ${resp.status}`);
@@ -2115,7 +2190,7 @@ export async function aiParse(sourcetype: string, sampleSnippet: string, onProgr
     return null;
   }
   try {
-    return await aiGenerateParse(sourcetype, sampleSnippet, onProgress, guidance);
+    return await aiGenerateParse(sourcetype, sampleSnippet, onProgress, guidance, examples);
   } catch (err) {
     // Callers depend on null meaning "fall back to a static parser", so the
     // failure must not throw — but it must not vanish either.
@@ -2311,7 +2386,10 @@ async function validatePipelineClient(args: ValidatePipelineArgs): Promise<Valid
   const outputEvents = await previewPack(workerGroup, packId, pipelineId, sampleId);
   const outputSample = outputEvents.slice(0, 8);
 
-  const r = await aiScorePipelineOutput(sourcetype, destFormat, sampleRaw, outputSample);
+  // The AI sees only the real events and their outputs: never a destination_test line (a parser
+  // test case) or what it produced (spec 298 Privacy). Same rule as the backend validator.
+  const aiView = aiValidationView(Array.isArray(content) ? content : [], outputEvents, 8);
+  const r = await aiScorePipelineOutput(sourcetype, destFormat, aiView.inputs, aiView.outputs);
   const score = Math.max(0, Math.min(100, Number(r.score) || 0));
   // Collect the field names present in the transformed output (excluding _raw
   // and internal cribl_/__ fields) so callers doing deterministic value-coverage
@@ -2495,11 +2573,19 @@ async function repairPipelineClient(args: RepairPipelineArgs): Promise<{ pipelin
   let currentOutput: any[] = [];
   if (sampleId) {
     const content = await criblFetch<any[]>(`/m/${workerGroup}/p/${packId}/system/samples/${encodeURIComponent(sampleId)}/content`);
-    sampleRaw = eventsToLines(Array.isArray(content) ? content : []).slice(0, 6);
-    try { currentOutput = (await previewPack(workerGroup, packId, pipelineId, sampleId)).slice(0, 4); } catch { /* ignore */ }
+    let previewAll: any[] = [];
+    try { previewAll = await previewPack(workerGroup, packId, pipelineId, sampleId); } catch { /* ignore */ }
+    // The repair model never sees a destination_test line or its output (spec 298 Privacy).
+    const view = aiValidationView(Array.isArray(content) ? content : [], previewAll, 6);
+    sampleRaw = view.inputs;
+    currentOutput = view.outputs.slice(0, 4);
   }
 
-  const newFunctions = await aiRepairPipeline(sourcetype, destFormat, conf.functions, sampleRaw, currentOutput, findings);
+  // A `_usage_optimized` pipeline's optimization functions are never sent to or edited by repair.
+  const { functions: newFunctions } = await repairKeepingUsageOptimization(pipelineId, conf.functions,
+    rest => aiRepairPipeline(sourcetype, destFormat, rest, sampleRaw, currentOutput, findings));
+  // Never PATCH an empty function list (it would also wipe the optimization functions).
+  if (!newFunctions.length) throw new Error('The model returned no functions.');
   const newConf = { ...conf, functions: newFunctions };
 
   await criblFetch(`/m/${workerGroup}/p/${packId}/pipelines/${pipelineId}`, {
@@ -3150,6 +3236,16 @@ export async function logPipelineScore(data: {
   ocsf_expected_class_uid?: number | null; // class this source should be (enforceable classes only)
   ocsf_schema_score?: number | null;       // real-schema oracle score, before any cap
   ocsf_cap?: number | null;                // envelope (55) / class (50) cap that bound the mapping score
+  // --- reference parsers (spec 295), AI-parse extraction with the setting on only ---
+  parse_examples?: number;                 // references in the AI parse prompt (0 = none qualified)
+  parse_example_sources?: string[];        // their bundled sourcetype names — never a sample key/value
+  // --- "Optimize, but stay parser-safe" (spec 299, src/usage-readme.ts): COUNTS only ---
+  usage_consumers_read?: number;
+  usage_used_fields?: number;
+  usage_dropped_keys?: number;
+  usage_blanked_columns?: number;
+  usage_bytes_saved_pct?: number | null;
+  usage_verified?: boolean;
   [k: `score_${number}`]: number | null | undefined; // per-trial columns score_1, score_2, …
 }): Promise<{ ok: boolean; reason?: string }> {
   // Best-effort/fire-and-forget by design — this NEVER throws. But it USED to
@@ -3266,12 +3362,22 @@ export async function scoreLivePipeline(ref: QualityPipelineRef): Promise<Qualit
     rawEvents,
     outputEvents: attempt.outputEvents,
     error: attempt.error,
+    splunkTa: ref.splunkTa,
+    ngsiemParser: ref.ngsiemParser,
+    // Spec 299: set only on a `_usage_optimized` ref (the quality entry point checks the id; the backend bundle is at its size limit).
+    verifiedRewrite: ref.usageRewrite,
   });
   const { auth, sampleKeys: _keys, ...score } = measured;
   return {
     ...score,
     report: auth
-      ? { score: auth.score, band: auth.band, scoreSource: auth.scoreSource, outputCount: attempt.outputEvents.length, inputCount: rawEvents.length }
+      ? {
+        score: auth.score, band: auth.band, scoreSource: auth.scoreSource, outputCount: attempt.outputEvents.length, inputCount: rawEvents.length,
+        // splunk_ta: what capSplunkTa did (counts + note only, never TA text).
+        ...(auth.splunkTa ? { splunkTa: auth.splunkTa } : {}),
+        // nextgen_parser: what capNgsiemParser did (counts + note only, never parser content).
+        ...(auth.ngsiemParser ? { ngsiemParser: auth.ngsiemParser } : {}),
+      }
       : null,
   };
 }
@@ -3304,10 +3410,24 @@ export async function proposeRepairPatch(
     // The same sample the SCORER measures against: a foreground or iframe
     // repair holds no sample text, and used to send the model an empty one
     // while asking it to fix the parsing.
-    const sampleRaw = (await qualitySampleLines({ ...args } as QualityPipelineRef)).slice(0, 6);
-    const functions = await aiRepairPipeline(
-      args.sourcetype, args.destFormat, conf.functions, sampleRaw, currentOutput.slice(0, 4), args.findings,
-    );
+    const scorerLines = await qualitySampleLines({ ...args } as QualityPipelineRef);
+    // The repair model never sees a destination_test line (a customer's parser test case) or the
+    // output it produced (spec 298 Privacy). Only the stored sample carries that mark, so read it;
+    // if it cannot be read, send no output rather than risk sending a test line's result.
+    let stored: unknown[] | null = null;
+    try {
+      const sid = await resolvePackSampleId(args.workerGroup, args.packId, args.sampleName);
+      const content = sid ? await criblFetch<any[]>(`/m/${args.workerGroup}/p/${args.packId}/system/samples/${encodeURIComponent(sid)}/content`) : null;
+      stored = Array.isArray(content) ? content : null;
+    } catch { stored = null; }
+    const view = aiValidationView(stored || [], currentOutput, 6);
+    const testLines = new Set((stored || []).filter(isDestinationTestEvent).map(e => String((e as { _raw?: unknown })?._raw ?? e).trim()));
+    const sampleRaw = (stored && !args.sampleEvents ? view.inputs : scorerLines.filter(l => !testLines.has(String(l).trim()))).slice(0, 6);
+    const outputForAi = stored ? view.outputs.slice(0, 4) : [];
+    // A `_usage_optimized` pipeline's optimization functions are never sent to or edited by repair.
+    const { functions } = await repairKeepingUsageOptimization(args.pipelineId, conf.functions, rest => aiRepairPipeline(
+      args.sourcetype, args.destFormat, rest, sampleRaw, outputForAi, args.findings,
+    ));
     if (!Array.isArray(functions) || !functions.length) return { ok: false, error: 'The model returned no functions.' };
     assertStageLive('the repair PATCH');
     await patchPipeline(args.packId, args.pipelineId, args.workerGroup, { ...conf, functions });
@@ -3430,9 +3550,19 @@ export async function repairQuality(opts: {
   /** Provenance context for golden evidence when the sample never passed a store (src/sample-provenance.ts). */
   sampleTier?: string;
   sourceMode?: string;
+  /** splunk_ta only: the TA, so the browser scorer can apply capSplunkTa. Never sent to the backend. */
+  splunkTa?: import('./splunk-ta').TaScoreContext | null;
+  /** nextgen_parser only: the NG-SIEM parser, so the browser scorer can apply capNgsiemParser. Never sent to the backend. */
+  ngsiemParser?: import('./ngsiem-parser').NgsiemParser | null;
+  /** Spec 299, `_usage_optimized` pipelines only: `usageRewriteFor(pipelineId, decision)` for the browser scorer. */
+  usageRewrite?: ((line: string) => string) | null;
+  /** Spec 299, `_usage_optimized` pipelines only: the serializable decision the standalone backend rebuilds it from. */
+  usageDecision?: import('./usage-pack').UsageDecision | null;
   onProgress?: (msg: string) => void;
 }): Promise<RepairQualityResult | null> {
   const q = loadQualitySettings();
+  // Spec 299: the usage rewrite/decision ride ONLY on a `_usage_optimized` pipeline.
+  const usageOpt = isUsageOptimizedPipeline(opts.pipelineId);
 
   // --- score-only: the shared engine's read-only path, in EVERY run mode ---
   if (opts.dryRun) {
@@ -3440,6 +3570,9 @@ export async function repairQuality(opts: {
       workerGroup: opts.workerGroup, packId: opts.packId, pipelineId: opts.pipelineId,
       sourcetype: opts.sourcetype, destFormat: opts.destFormat, sampleName: opts.sampleName,
       sampleEvents: opts.sampleEvents, sampleTier: opts.sampleTier, sourceMode: opts.sourceMode,
+      ...(opts.splunkTa ? { splunkTa: opts.splunkTa } : {}),
+      ...(opts.ngsiemParser ? { ngsiemParser: opts.ngsiemParser } : {}),
+      usageRewrite: usageOpt ? opts.usageRewrite : null,
     };
     const transition = await runQualityTransition({
       phase: 'repair-score',
@@ -3481,6 +3614,9 @@ export async function repairQuality(opts: {
       workerGroup: opts.workerGroup, packId: opts.packId, pipelineId: opts.pipelineId,
       sourcetype: opts.sourcetype, destFormat: opts.destFormat, sampleName: opts.sampleName,
       sampleEvents: opts.sampleEvents, sampleTier: opts.sampleTier, sourceMode: opts.sourceMode,
+      ...(opts.splunkTa ? { splunkTa: opts.splunkTa } : {}),
+      ...(opts.ngsiemParser ? { ngsiemParser: opts.ngsiemParser } : {}),
+      usageRewrite: usageOpt ? opts.usageRewrite : null,
     };
     // The transitions the background runner spreads over ticks, run back to
     // back by the SAME engine — including its safety: a transition that throws
@@ -3555,6 +3691,7 @@ export async function repairQuality(opts: {
         // The server cannot see where the sample came from; golden evidence needs
         // it (golden-trust R1). Null = unknown, which the store refuses.
         ...describeSampleProvenance(provenanceLines, { sampleTier: opts.sampleTier, sourceMode: opts.sourceMode }),
+        usageDecision: usageOpt ? opts.usageDecision : undefined,
       }),
     });
     if (!resp.body) {

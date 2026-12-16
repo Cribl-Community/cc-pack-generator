@@ -4,6 +4,7 @@
 // Check Point `src` swallowed `_time` and `host`, and CommonSecurityLog then
 // had no host to put in DeviceName. Lift the inner log back out and keep the
 // envelope fields the destination columns read.
+import { DESTINATION_TEST_PROVENANCE, PROVENANCE_FIELD, isDestinationTestEvent } from './sample-provenance';
 
 export interface LiftedSampleEvent {
   _raw: string;
@@ -63,8 +64,15 @@ export function liftCriblEventSample(sampleEvents: string): LiftedSample {
  * The event stored as a pack sample. Keeps `host` and `source` (CommonSecurityLog
  * DeviceName reads `host`) and unwraps a `_raw` that is itself a Cribl event.
  * `structuredSample` callers keep every field themselves and must not use this.
+ * A `destination_test` event (src/sample-provenance.ts) keeps its `__provenance`
+ * mark, so the stored sample still says which lines are a destination's test
+ * cases rather than real vendor lines.
  */
-export function vendorSampleEvent(evt: unknown, nowSec: number): { _raw: string; _time: number; host?: string; source?: string } {
+export function vendorSampleEvent(evt: unknown, nowSec: number): { _raw: string; _time: number; host?: string; source?: string; __provenance?: typeof DESTINATION_TEST_PROVENANCE } {
+  if (evt && typeof evt === 'object' && isDestinationTestEvent(evt) && typeof (evt as { _raw?: unknown })._raw === 'string') {
+    const rec = evt as { _raw: string; _time?: unknown };
+    return { _raw: rec._raw, _time: finiteTime(rec._time) ?? nowSec, [PROVENANCE_FIELD]: DESTINATION_TEST_PROVENANCE };
+  }
   if (typeof evt === 'string') {
     const one = liftCriblEventLine(evt);
     return {

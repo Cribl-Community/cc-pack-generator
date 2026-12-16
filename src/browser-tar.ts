@@ -115,6 +115,11 @@ export function createTarBlob(entries: TarEntry[]): Blob {
   return new Blob(blobParts, { type: 'application/octet-stream' });
 }
 
+/** Extra files allowed into a pack: the Splunk TA copy and the lookup CSVs its translated LOOKUPs read. */
+export function isPackExtraPath(path: string): boolean {
+  return /^data\/(destination-formats|lookups)\//.test(path) && !path.split('/').includes('..');
+}
+
 export async function buildPackCrbl(opts: {
   packId: string;
   pipelineId: string;
@@ -129,6 +134,8 @@ export async function buildPackCrbl(opts: {
   datagenData?: string | null;
   datagenFileName?: string | null;
   breakerYml?: string | null;
+  /** Extra text files at pack-relative paths (the Splunk TA under data/destination-formats/splunk-ta/). */
+  extraFiles?: { path: string; text: string }[] | null;
 }): Promise<Blob> {
   const entries: TarEntry[] = [];
 
@@ -153,6 +160,14 @@ export async function buildPackCrbl(opts: {
   if (opts.datagenConf && opts.datagenData && opts.datagenFileName) {
     entries.push({ name: 'default/data/sources/datagen/conf.yml', content: opts.datagenConf });
     entries.push({ name: `default/data/datagen/${opts.datagenFileName}`, content: opts.datagenData });
+  }
+
+  for (const f of opts.extraFiles || []) {
+    // TA files + lookups (isPackExtraPath), and a second pipeline's conf (`<base>_usage_optimized`, spec 299).
+    const ok = isPackExtraPath(f.path) || (/^default\/pipelines\/[\w.-]+\/conf\.yml$/.test(f.path) && !f.path.split('/').includes('..'));
+    if (ok) {
+      entries.push({ name: f.path, content: f.text });
+    }
   }
 
   const tarBlob = createTarBlob(entries);

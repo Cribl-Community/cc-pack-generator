@@ -11,11 +11,17 @@
 // router, and leaving the screen through the rail or Home resets it.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  CVE_SORTS, DEFAULT_CVE_SORT, cveYear, sortCves, type Cve, type CveSort,
   PAGE_SIZE, SITE_URL, categoryOf, cveIds, decorate, diagramSvg, loadEntry, loadLibrary, logoUrl, pageButtons, pageOf, search,
   type DecoratedField, type Entry, type Library, type LogSample, type Optimization,
 } from './goatpedia';
 import { FUNCTION_NAMES, copyTexts, describe, kb, logOf, measuredPct, pipelineFor } from './goatpedia-stream';
 import { SEP } from './goatpedia-parse';
+import { getRunMode } from './run-mode';
+import GoatpediaDraftForm from './GoatpediaDraftForm';
+import { checkDraft, repairDraftShape, type DraftEntry } from './goatpedia-draft';
+import { RequestChange, RequestDevice, REQUEST_CHANGE_LABEL, REQUEST_DEVICE_LABEL } from './GoatpediaRequests';
+import { defaultDraftStore, drafterId, draftStateLine, loadDrafts, mergeDrafts, saveDraft, saveStateOf, tagDraftSample, type DraftSaveState, type MergedEntry } from './goatpedia-drafts-store';
 import './goatpedia.css';
 
 type Tab = 'overview' | 'network' | 'logs' | 'cves' | 'detect' | 'optimize';
@@ -24,9 +30,13 @@ type View = { kind: 'browse' } | { kind: 'article'; id: string; tab: Tab; log: n
 /** Full articles fetched so far, for this session. */
 const FULL = new Map<string, Entry>();
 
+const isDraft = (e: Entry): boolean => !!(e as MergedEntry).draft;
+
 /** The full article: fetched from e/<id>.json once, unless the library already holds it. */
 function useFullEntry(lib: Library, id: string): { entry: Entry | null; error: string | null } {
-  const known = lib.complete ? lib.entries.find((x) => x.id === id) ?? null : FULL.get(id) ?? null;
+  // A draft only exists here (App KV / this session), so its body is already in the library.
+  const draft = lib.entries.find((x) => x.id === id && isDraft(x)) ?? null;
+  const known = draft ?? (lib.complete ? lib.entries.find((x) => x.id === id) ?? null : FULL.get(id) ?? null);
   const [loaded, setLoaded] = useState<{ id: string; entry: Entry | null; error: string | null } | null>(null);
   useEffect(() => {
     if (known) return;
@@ -107,9 +117,12 @@ function Mark({ text, q }: { text: string; q: string }) {
   return <>{out}</>;
 }
 
-function Browse({ lib, q, cat, page, onQuery, onCat, onPage, onOpen }: {
+function Browse({ lib, q, cat, page, onQuery, onCat, onPage, onOpen, onDrafted, onRequest }: {
   lib: Library; q: string; cat: string | null; page: number;
   onQuery: (q: string) => void; onCat: (c: string | null) => void; onPage: (p: number) => void; onOpen: (id: string) => void;
+  onDrafted: (entry: DraftEntry) => void;
+  /** Open Request a device, pre-filled with this name. */
+  onRequest: (prefill: string) => void;
 }) {
   const { entries, categories } = lib;
   const hits = search(entries, categories, q).filter((x) => !cat || x.e.category === cat);
@@ -117,8 +130,13 @@ function Browse({ lib, q, cat, page, onQuery, onCat, onPage, onOpen }: {
   const shown = pageOf(hits, page, PAGE_SIZE);
   return (
     <div className="gp-browse">
-      <h2>Goatpedia library</h2>
-      <p className="gp-desc">How each device works, the logs it produces, sample events, CVEs, detections and optimizations. Read live from the Goatpedia library, so it is always current.</p>
+      <div className="gp-head">
+        <div>
+          <h2>Goatpedia library</h2>
+          <p className="gp-desc">How each device works, the logs it produces, sample events, CVEs, detections and optimizations. Read live from the Goatpedia library, so it is always current.</p>
+        </div>
+        <button type="button" className="gp-req" onClick={() => onRequest('')}>{REQUEST_DEVICE_LABEL}</button>
+      </div>
       <label className="gp-search">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         <input id="gp-q" value={q} placeholder="Search devices, vendors, sourcetypes, CVEs…" aria-label="Search the library" onChange={(ev) => onQuery(ev.target.value)} />
@@ -144,13 +162,23 @@ function Browse({ lib, q, cat, page, onQuery, onCat, onPage, onOpen }: {
               <div>{e.sourcetypes.slice(0, 3).map((s) => <span className="st" key={s.st}><Mark text={s.st} q={q} /></span>)}</div>
               <div className="badges">
                 {cv.length ? <span className="b" style={{ background: '#fee2e2', color: '#b91c1c' }}>{cv.length} CVE{cv.length > 1 ? 's' : ''}</span> : null}
-                {e.status === 'full'
-                  ? <span className="b" style={{ background: '#dcfce7', color: '#166534' }}>full article</span>
-                  : <span className="b" style={{ background: '#fef3c7', color: '#92400e' }}>stub</span>}
+                {isDraft(e)
+                  ? <span className="b" style={{ background: '#e0e7ff', color: '#3730a3' }}>Unreviewed</span>
+                  : e.status === 'full'
+                    ? <span className="b" style={{ background: '#dcfce7', color: '#166534' }}>full article</span>
+                    : <span className="b" style={{ background: '#fef3c7', color: '#92400e' }}>stub</span>}
               </div>
             </Go>
           );
-        }) : <div className="empty">Nothing matches that search.</div>}
+        }) : (
+          <div className="empty">
+            Nothing matches that search.
+            {/* Drafting needs the browser (AI + App KV): a Backend Function never shows it. */}
+            {getRunMode() !== 'backend' ? <GoatpediaDraftForm lib={lib} query={q} onOpen={onOpen} onDrafted={onDrafted} /> : null}
+            <div className="gp-req-or">Rather have the Goatpedia team add it?</div>
+            <button type="button" className="gp-req" onClick={() => onRequest(q.trim())}>{q.trim() ? `＋ Request “${q.trim()}”` : REQUEST_DEVICE_LABEL}</button>
+          </div>
+        )}
       </div>
       <Pager page={shown.page} pages={shown.pages} onPage={onPage} />
     </div>
@@ -282,10 +310,38 @@ function LogView({ e, logi, onLog }: { e: Entry; logi: number; onLog: (i: number
   );
 }
 
-function Article({ lib, id, tab, logi, onTab, onLog, onOpen, onBrowse, onBuild }: {
-  lib: Library; id: string; tab: Tab; logi: number;
+function CveList({ cves }: { cves?: Cve[] }) {
+  const [sort, setSort] = useState<CveSort>(DEFAULT_CVE_SORT);
+  return (
+    <>
+      <div className="gp-cve-sort" role="group" aria-label="Sort vulnerabilities">
+        {CVE_SORTS.map((s) => (
+          <button type="button" key={s.key} aria-pressed={sort === s.key} onClick={() => setSort(s.key)}>{s.label}</button>
+        ))}
+      </div>
+      {sortCves(cves, sort).map((v) => (
+        <div className="cve" key={v.id}>
+          <div><div className="score" style={{ background: cvssColor(v.cvss ?? 0) }}>{(v.cvss ?? 0).toFixed(1)}<small>CVSS</small></div>{v.kev ? <div style={{ textAlign: 'center', marginTop: 6 }}><span className="b" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 11 }}>CISA KEV</span></div> : null}</div>
+          <div>
+            <h4><a href={`https://nvd.nist.gov/vuln/detail/${v.id}`} target="_blank" rel="noopener">{v.id}</a> — {v.title}{cveYear(v) ? <span className="gp-cve-year"> {cveYear(v)}</span> : null}</h4>
+            <div className="kv">
+              <b>Scope</b><span>{v.scope === 'device' ? 'The device itself' : 'Traffic type it protects'}</span>
+              <b>Affected</b><span>{v.affected}</span>
+              {v.fixed ? <><b>Fixed in</b><span>{v.fixed}</span></> : null}
+              <b>How to identify</b><span>{v.detect}</span>
+              <b>Avoid / mitigate</b><span>{v.avoid}</span>
+            </div>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function Article({ lib, id, tab, logi, save, removed, onTab, onLog, onOpen, onBrowse, onBuild, onChange }: {
+  lib: Library; id: string; tab: Tab; logi: number; save: DraftSaveState | undefined; removed?: string[];
   onTab: (t: Tab) => void; onLog: (i: number) => void; onOpen: (id: string) => void;
-  onBrowse: (cat: string | null) => void; onBuild: (e: Entry) => void;
+  onBrowse: (cat: string | null) => void; onBuild: (e: Entry) => void; onChange: (e: Entry) => void;
 }) {
   const { entries, categories } = lib;
   const card = entries.find((x) => x.id === id);
@@ -295,8 +351,15 @@ function Article({ lib, id, tab, logi, onTab, onLog, onOpen, onBrowse, onBuild }
   if (error) return <div className="page"><h1>Could not load this article</h1><p>{error}.</p><p><Go to={() => onBrowse(null)}>Back to the library</Go></p></div>;
   if (!e) return <div className="page"><p>Loading article…</p></div>;
   const c = categoryOf(categories, e.category);
-  const full = e.status === 'full';
-  const shown: Tab = full ? tab : 'overview';
+  const draft = isDraft(e);
+  const full = e.status === 'full' || draft;
+  const noCves = draft && !(e.cves || []).length;
+  const shown: Tab = full && !(noCves && tab === 'cves') ? tab : 'overview';
+  const check = draft ? checkDraft(e as unknown as DraftEntry, categories) : null;
+  const privacy = check ? check.problems.filter((p) => p.kind === 'privacy') : [];
+  // "on this instance" only once saveDraft landed in App KV; refused / failed / standalone say so.
+  const state = draftStateLine({ privacyFindings: privacy.length, save, notPublished: (e as MergedEntry).notPublished, mode: getRunMode() });
+  const parsesOk = !!check && check.problems.every((p) => p.kind === 'privacy');
   const kev = (e.cves || []).filter((x) => x.kev).length;
   const traffic = (e.logs || [])[0];
   const byId = (rid: string) => entries.find((x) => x.id === rid);
@@ -312,6 +375,16 @@ function Article({ lib, id, tab, logi, onTab, onLog, onOpen, onBrowse, onBuild }
           <div><h1>{e.name}</h1><div className="v">{e.vendor} · {c.label}{e.aka?.length ? ` · aka ${e.aka.join(', ')}` : ''}</div></div>
         </div>
         <div className="lede">{e.summary}</div>
+        {check ? (
+          <div className="gp-draft-banner" role="status">
+            <b>Unreviewed · AI draft.</b> Checked by code: parses {parsesOk ? '✓' : '✗'}, privacy {privacy.length ? '✗' : '✓'}
+            {check.problems.length ? (
+              <ul>{check.problems.map((p) => <li key={`${p.field}:${p.reason}`}>{p.field}: {p.reason}</li>)}</ul>
+            ) : null}
+            {removed?.length ? <p>Removed because of their shape: {removed.join('; ')}.</p> : null}
+            <div className="gp-draft-state">{state}</div>
+          </div>
+        ) : null}
         {full && traffic ? (
           <div className="glance">
             <div><small>Sourcetypes</small><b>{e.sourcetypes.length}</b> · <span className="st">{e.sourcetypes[0].st}</span></div>
@@ -323,11 +396,12 @@ function Article({ lib, id, tab, logi, onTab, onLog, onOpen, onBrowse, onBuild }
         ) : null}
       </div></div>
       <div className="tabwrap"><div className="tabs">
-        {full ? TABS.map(([k, label, n]) => (
+        {full ? TABS.filter(([k]) => !(noCves && k === 'cves')).map(([k, label, n]) => (
           <Go key={k} to={() => onTab(k)} className={shown === k ? 'on' : ''}>
             {label}{n && e[n]?.length ? <span className="n">{e[n]!.length}</span> : null}
           </Go>
         )) : null}
+        <button type="button" className="gp-req" onClick={() => onChange(e)}>{REQUEST_CHANGE_LABEL}</button>
         {build}
       </div></div>
       <div className="body">
@@ -350,21 +424,7 @@ function Article({ lib, id, tab, logi, onTab, onLog, onOpen, onBrowse, onBuild }
         ) : shown === 'logs' ? <LogView e={e} logi={logi} onLog={onLog} />
           : shown === 'cves' ? (
             <div className="box"><h2>Known vulnerabilities <span style={{ fontWeight: 400, color: 'var(--muted)', fontSize: 13 }}>— the device itself and the traffic it protects</span></h2>
-              {(e.cves || []).map((v) => (
-                <div className="cve" key={v.id}>
-                  <div><div className="score" style={{ background: cvssColor(v.cvss ?? 0) }}>{(v.cvss ?? 0).toFixed(1)}<small>CVSS</small></div>{v.kev ? <div style={{ textAlign: 'center', marginTop: 6 }}><span className="b" style={{ background: '#fee2e2', color: '#b91c1c', fontSize: 11 }}>CISA KEV</span></div> : null}</div>
-                  <div>
-                    <h4><a href={`https://nvd.nist.gov/vuln/detail/${v.id}`} target="_blank" rel="noopener">{v.id}</a> — {v.title}</h4>
-                    <div className="kv">
-                      <b>Scope</b><span>{v.scope === 'device' ? 'The device itself' : 'Traffic type it protects'}</span>
-                      <b>Affected</b><span>{v.affected}</span>
-                      {v.fixed ? <><b>Fixed in</b><span>{v.fixed}</span></> : null}
-                      <b>How to identify</b><span>{v.detect}</span>
-                      <b>Avoid / mitigate</b><span>{v.avoid}</span>
-                    </div>
-                  </div>
-                </div>
-              ))}
+              <CveList cves={e.cves} />
             </div>
           ) : shown === 'detect' ? (e.detections || []).map((d) => (
             <div className="box" key={d.title}>
@@ -408,13 +468,30 @@ export default function GoatpediaPage({ onBuildPack }: { onBuildPack: (entry: En
   const [cat, setCat] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const scroller = useRef<HTMLDivElement>(null);
+  // Drafts shared on this instance (searched) and drafts held only for reading (privacy findings).
+  const [shared, setShared] = useState<DraftEntry[]>([]);
+  const [local, setLocal] = useState<DraftEntry[]>([]);
+  const [fileError, setFileError] = useState<string | null>(null);
+  // Request a device / Request a change (the site's flow: GitHub's pre-filled issue form).
+  const [request, setRequest] = useState<{ kind: 'device'; prefill: string } | { kind: 'change'; entry: Entry } | null>(null);
+  // Save outcome per draft id drafted this session; a draft loaded from the store is saved by definition.
+  const [saves, setSaves] = useState<Record<string, DraftSaveState>>({});
+  const saveToken = useRef<Record<string, number>>({});
+  // Parts removed from a draft because of their shape, per id: listed on the banner.
+  const [repairs, setRepairs] = useState<Record<string, string[]>>({});
 
   useEffect(() => {
     let gone = false;
     setLib(null);
     setError(null);
     loadLibrary()
-      .then((next) => { if (!gone) setLib(next); })
+      .then((next) => {
+        if (gone) return;
+        setLib(next);
+        void loadDrafts(defaultDraftStore()).then((d) => { if (!gone) setShared(d); })
+          // The published library still shows; the SE is told the team's drafts are missing, not shown none.
+          .catch((err: unknown) => { if (!gone) setFileError(`Drafts shared on this instance could not be read${err instanceof Error ? ` (${err.message})` : ''}.`); });
+      })
       .catch((err: unknown) => { if (!gone) setError(err instanceof Error ? err.message : 'The library could not be loaded'); });
     return () => { gone = true; };
   }, [attempt]);
@@ -429,6 +506,42 @@ export default function GoatpediaPage({ onBuildPack }: { onBuildPack: (entry: En
   const query = (next: string) => { setQ(next); setPage(1); };
   const pickCat = (c: string | null) => { setCat(c); setPage(1); };
 
+  // A finished draft opens at once. Only a privacy-clean one is written (App KV / localStorage) and searched.
+  const drafted = (raw: DraftEntry) => {
+    if (!lib) return;
+    // A badly shaped part (an optimization whose stream is text, a detection with no signals) is
+    // removed and listed on the banner; the sections that passed still open (SPEC). Only a draft
+    // missing what every article needs (name, vendor, summary, sourcetypes) cannot be shown.
+    const { entry, dropped, problems: shape } = repairDraftShape(raw);
+    setRepairs((cur) => ({ ...cur, [entry.id]: dropped.map((d) => d.reason) }));
+    if (shape.length) {
+      setFileError(`This draft can't be shown: ${shape.slice(0, 5).map((p) => `${p.field}: ${p.reason}`).join('; ')}${shape.length > 5 ? ` (and ${shape.length - 5} more)` : ''}.`);
+      setView({ kind: 'browse' });
+      return;
+    }
+    setFileError(null);
+    setLocal((cur) => [...cur.filter((x) => x.id !== entry.id), entry]);
+    open(entry.id);
+    // The state line follows the real outcome: saving… → saved, or refused / failed with the reason.
+    const token = (saveToken.current[entry.id] || 0) + 1;
+    saveToken.current[entry.id] = token;
+    const settle = (s: DraftSaveState) => { if (saveToken.current[entry.id] === token) setSaves((cur) => ({ ...cur, [entry.id]: s })); };
+    settle({ kind: 'saving' });
+    void saveDraft(defaultDraftStore(), entry, lib.entries.map((x) => x.id), lib.categories, { drafter: drafterId() })
+      .then((r) => {
+        settle(saveStateOf(r));
+        if (r.ok) setShared((cur) => [...cur.filter((x) => x.id !== entry.id), entry]);
+      })
+      .catch((err: unknown) => settle({ kind: 'failed', reason: err instanceof Error ? err.message : 'the write was refused' }));
+  };
+  // Build a pack from a draft: its synthetic sample is tagged AI-written first, so it can never become a golden or pool sample.
+  const build = (entry: Entry) => { if (isDraft(entry)) tagDraftSample(entry as unknown as DraftEntry); onBuildPack(entry); };
+  const searched = lib ? mergeDrafts(lib, shared) : null;
+  // The version just drafted is the one read (and whose save state is shown), even if an older one is shared.
+  const reading = lib ? mergeDrafts(lib, [...local, ...shared.filter((s) => !local.some((x) => x.id === s.id))]) : null;
+  const saveOf = (id: string): DraftSaveState | undefined =>
+    saves[id] ?? (shared.some((s) => s.id === id) ? { kind: 'saved' } : undefined);
+
   return (
     <div className="goatpedia" ref={scroller}>
       {error ? (
@@ -438,16 +551,24 @@ export default function GoatpediaPage({ onBuildPack }: { onBuildPack: (entry: En
           <button type="button" className="btn" onClick={() => setAttempt((n) => n + 1)}>Retry</button>
           {' '}<a className="btn" href={SITE_URL} target="_blank" rel="noopener">Open the public site</a>
         </div>
-      ) : !lib ? (
+      ) : !lib || !searched || !reading ? (
         <div className="page"><p>Loading library…</p></div>
       ) : view.kind === 'browse' ? (
-        <Browse lib={lib} q={q} cat={cat} page={page} onQuery={query} onCat={pickCat} onPage={setPage} onOpen={open} />
+        <>
+        {fileError ? <div className="page"><p role="alert">{fileError}</p></div> : null}
+        <Browse lib={searched} q={q} cat={cat} page={page} onQuery={query} onCat={pickCat} onPage={setPage} onOpen={open} onDrafted={drafted}
+          onRequest={(prefill) => setRequest({ kind: 'device', prefill })} />
+        </>
       ) : (
-        <Article lib={lib} id={view.id} tab={view.tab} logi={view.log}
+        <Article lib={reading} id={view.id} tab={view.tab} logi={view.log} save={saveOf(view.id)} removed={repairs[view.id]}
           onTab={(tab) => setView({ ...view, tab, log: 0 })}
           onLog={(log) => setView({ ...view, tab: 'logs', log })}
-          onOpen={open} onBrowse={browse} onBuild={onBuildPack} />
+          onOpen={open} onBrowse={browse} onBuild={build} onChange={(entry) => setRequest({ kind: 'change', entry })} />
       )}
+      {lib && request?.kind === 'device' ? (
+        <RequestDevice lib={lib} prefill={request.prefill} onClose={() => setRequest(null)} onOpen={(id) => { setRequest(null); open(id); }} />
+      ) : null}
+      {request?.kind === 'change' ? <RequestChange entry={request.entry} onClose={() => setRequest(null)} /> : null}
     </div>
   );
 }

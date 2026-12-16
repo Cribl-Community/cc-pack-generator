@@ -17,6 +17,7 @@ import { pipelineVisualizerUrl, VISUALIZER_REPORT_NOTE, type VisualizerAvailabil
 import { PipelineVisualizerLink } from './PipelineVisualizerLink';
 import { PerformanceModePanel } from './PerformanceModePanel';
 import { recordSeenFields } from './vendor-field-library';
+import type { ExtractionInspection } from './extraction-inspector';
 
 export interface ReportProfileArgs { workerGroup: string; packId: string; pipelineId: string; sampleName: string; sourcetype?: string; }
 export type ReportStageSource = 'search' | 'golden' | 'copilot' | 'ai' | 'static' | 'none';
@@ -44,6 +45,8 @@ export interface ReportFormatVM {
   average: number | null;
   scores: { extraction: ReportStageScore; mapping: ReportStageScore; optimization: ReportStageScore };
   extractionReason?: string;
+  /** The reasons of a stage that decides the overall score (NG SIEM raw fidelity, Splunk CSV, Splunk TA). */
+  overallReasons?: string[];
   mappingReason?: string;
   rawLine: string;
   extractedFields: ReportField[];
@@ -58,6 +61,8 @@ export interface ReportFormatVM {
   sampleStats?: ReportSampleStats;
   stageStats?: ReportStageStat[];
   profileArgs?: ReportProfileArgs;
+  inspection?: ExtractionInspection; // sample-value inspection, shown under Extraction
+  complexityLine?: { text: string; warn: boolean } | null; // "Complexity: …" line under Extraction
 }
 
 const COLORS = ['#0958d9', '#722ed1', '#d46b08', '#389e0d', '#c41d7f', '#1d39c4', '#d48806', '#08979c', '#7cb305', '#597ef7', '#eb2f96', '#0891b2'];
@@ -200,6 +205,39 @@ function StageScore({ name, s }: { name: string; s: ReportStageScore }) {
   );
 }
 
+const LOST_REASON_WORDS: Record<string, string> = {
+  'sanitizer-dropped': 'dropped by the safety sanitizer',
+  'removed-after-extract': 'extracted, then removed',
+  'not-extracted': 'no extractor read it',
+  'unknown': 'could not tell',
+};
+
+// Collapsed-by-default list of every sample value and where it ended up.
+function SampleValuesPanel({ inspection }: { inspection: ExtractionInspection }) {
+  const lost = inspection.rows.filter(r => r.status === 'lost');
+  const reached = inspection.rows.filter(r => r.status === 'reached');
+  const { renamed, dropped } = inspection.sanitizer;
+  return (
+    <details className="sr-values">
+      <summary>Sample values — {inspection.reached} of {inspection.total} reached the output</summary>
+      {renamed.length > 0 && <p className="sr-note">Renamed by the sanitizer: <b>{renamed.join(', ')}</b></p>}
+      {dropped.length > 0 && <p className="sr-note">Dropped by the sanitizer: <b>{dropped.join(', ')}</b></p>}
+      {lost.length > 0 && (
+        <table className="sr-fns sr-lost">
+          <thead><tr><th>Lost value</th><th>Why</th></tr></thead>
+          <tbody>{lost.map((r, i) => <tr key={i}><td><code>{r.value}</code></td><td>{LOST_REASON_WORDS[r.reason || 'unknown'] || LOST_REASON_WORDS.unknown}</td></tr>)}</tbody>
+        </table>
+      )}
+      {reached.length > 0 && (
+        <table className="sr-fns sr-reached">
+          <thead><tr><th>Reached value</th><th>Output field(s)</th></tr></thead>
+          <tbody>{reached.map((r, i) => <tr key={i}><td><code>{r.value}</code></td><td>→ {r.fields.join(', ')}</td></tr>)}</tbody>
+        </table>
+      )}
+    </details>
+  );
+}
+
 function FormatView({ vm, profile, profileState }: { vm: ReportFormatVM; profile: CriblPipelineProfile | null; profileState?: 'loading' | 'done' | 'error' }) {
   const fields = useMemo(() => vm.extractedFields.map((f, i) => ({ ...f, color: COLORS[i % COLORS.length] })), [vm]);
   const colorOf = (name: string) => fields.find(f => f.name === name)?.color || '#98a2b3';
@@ -223,6 +261,7 @@ function FormatView({ vm, profile, profileState }: { vm: ReportFormatVM; profile
           <StageScore name="Optimization" s={vm.scores.optimization} />
         </div>
       </div>
+      {vm.overallReasons?.length ? <ul className="sr-overall-why">{vm.overallReasons.map((r, i) => <li key={i}>{r}</li>)}</ul> : null}
 
       {/* ---- 1. Raw in ---- */}
       <section className="sr-stage">
@@ -239,6 +278,7 @@ function FormatView({ vm, profile, profileState }: { vm: ReportFormatVM; profile
         <div className="sr-shead"><span className="sr-num">2</span><strong>Extraction</strong><span className="sr-sub">fields pulled from _raw</span><span className="sr-spacer" /><span className={`sr-pill score-${bandOfScore(vm.scores.extraction.v)}`}>{vm.scores.extraction.v ?? 'N/A'}</span></div>
         <div className="sr-sbody">
           {vm.extractionReason && <p className="sr-reason">{vm.extractionReason}</p>}
+          {vm.complexityLine && <p className={`sr-fmt-note ${vm.complexityLine.warn ? 'warn' : 'ok'}`}>{vm.complexityLine.text}</p>}
           <div className="sr-chips">
             {fields.length ? fields.map(f => (
               <span key={f.name} className="sr-chip" style={{ borderColor: f.color + '55', background: f.color + '12', color: f.color }}>
@@ -246,6 +286,7 @@ function FormatView({ vm, profile, profileState }: { vm: ReportFormatVM; profile
               </span>
             )) : <span className="sr-dim">No extracted fields recorded.</span>}
           </div>
+          {vm.inspection && <SampleValuesPanel inspection={vm.inspection} />}
         </div>
       </section>
 
@@ -475,6 +516,7 @@ function renderFormatPage(vm: ReportFormatVM, profile: CriblPipelineProfile | nu
         <div class="overall"><div class="big" style="color:${reportScoreColor(vm.band)}">${vm.average ?? '—'}</div><div class="lbl">Average · value coverage</div></div>
         <div class="stagescores">${ss('Extraction', vm.scores.extraction)}${ss('Mapping', vm.scores.mapping)}${ss('Optimization', vm.scores.optimization)}</div>
       </div>
+      ${vm.overallReasons?.length ? `<ul class="reason">${vm.overallReasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
       <div class="grid2">
         <div class="col">
           <h3>1 · Raw in</h3><pre class="raw">${rawHtml}</pre>

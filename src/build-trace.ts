@@ -7,6 +7,7 @@
  */
 
 import { functionComposition } from './function-composition';
+import type { ExtractionInspection } from './extraction-inspector';
 
 export type BuildTraceStage = 'build' | 'sample' | 'recognition' | 'extraction' | 'mapping' | 'optimization' | 'finalize';
 export type BuildTraceEventKind = 'info' | 'candidate' | 'decision' | 'score' | 'golden' | 'warning' | 'error';
@@ -19,7 +20,75 @@ export interface BuildTraceEvent {
   detail?: unknown;
 }
 
+/** Event shape summary stored in the trace: formats and kinds only, never key names or values. */
+export interface TraceComplexity {
+  score: number;
+  level: 'simple' | 'compound' | 'complex';
+  /** Parallel arrays: the top-level segments' formats and kinds, in order. */
+  formats: string[];
+  kinds: string[];
+  reasons: string[];
+}
+export interface TraceReliability {
+  grade: 'reliable' | 'positional' | 'fragile' | 'unknown';
+  /** The grade's why (finding text), when there is one. */
+  why?: string;
+}
+
+const FORMAT_LABEL: Record<string, string> = {
+  syslog: 'syslog', prefix: 'prefix', json: 'JSON', kvp: 'key=value', cef: 'CEF', leef: 'LEEF',
+  xml: 'XML', csv: 'CSV', tsv: 'TSV', psv: 'pipe-delimited', text: 'text',
+};
+
+/** Trace-safe complexity: drops segment field names and any reason that names keys. */
+export function complexityForTrace(c: { score: number; level: TraceComplexity['level']; shape: { kind: string; format: string }[]; reasons: string[] } | null | undefined): TraceComplexity | undefined {
+  if (!c) return undefined;
+  return {
+    score: c.score,
+    level: c.level,
+    formats: c.shape.map(s => s.format),
+    kinds: c.shape.map(s => s.kind),
+    reasons: c.reasons.filter(r => !/^Keys /.test(r) && !/"[^"]*" field/.test(r)),
+  };
+}
+
+export function reliabilityForTrace(a: { grade: TraceReliability['grade']; findings: { reliability: string; why: string }[] } | null | undefined): TraceReliability | undefined {
+  if (!a) return undefined;
+  const worst = a.findings.find(f => f.reliability === a.grade) ?? a.findings[0];
+  return { grade: a.grade, ...(worst?.why ? { why: worst.why } : {}) };
+}
+
+/**
+ * The extraction stage card's one-line summary. Null for a simple event read
+ * reliably (or when there is nothing recorded). `warn` marks a fragile method.
+ */
+export function complexityCardLine(complexity?: TraceComplexity | null, reliability?: TraceReliability | null): { text: string; warn: boolean } | null {
+  const grade = reliability?.grade;
+  const simple = !complexity || complexity.level === 'simple';
+  if (simple && (!grade || grade === 'reliable')) return null;
+  const parts: string[] = [];
+  if (complexity && !simple) {
+    const kinds = complexity.kinds ?? [];
+    const shape = (complexity.formats ?? []).map((f, i) => {
+      const name = FORMAT_LABEL[f] ?? f;
+      const k = kinds[i];
+      return k && k !== 'payload' ? `${name} ${k}` : name;
+    }).join(' + ');
+    parts.push(`Complexity: ${complexity.level}${shape ? ` — ${shape}` : ''}`);
+  }
+  if (grade) {
+    const warn = grade === 'fragile';
+    parts.push(`method: ${grade}${warn && reliability?.why ? ` (${reliability.why})` : ''}`);
+  }
+  const text = parts.length === 2 ? parts.join(' · ') : parts[0].replace(/^method/, 'Extraction method');
+  return { text, warn: grade === 'fragile' };
+}
+
 export interface BuildTraceStageResult {
+  /** Extraction stage only: event shape (no key names). Absent on older traces. */
+  complexity?: TraceComplexity;
+  /** Extraction stage only: the winner's reliability audit. Absent on older traces. */
+  reliability?: TraceReliability;
   stage: 'extraction' | 'mapping' | 'optimization';
   source: string;
   score: number | null;
@@ -28,6 +97,13 @@ export interface BuildTraceStageResult {
   stats?: unknown;
   outputPreview: unknown[];
   recordedAt: string;
+  /**
+   * Extraction stage only: which sample values reached the FULL stage output and
+   * why the rest did not (src/extraction-inspector.ts). Absent on mapping and
+   * optimization, on older traces, and when the inspector failed. Holds sample
+   * values, so summarizeBuildTraceForAi never prints it.
+   */
+  inspection?: ExtractionInspection;
 }
 
 export interface BuildTrace {
@@ -94,6 +170,8 @@ export interface TraceableStageResult {
   reasons: string[];
   out?: unknown[];
   stats?: unknown;
+  complexity?: TraceComplexity;
+  reliability?: TraceReliability;
 }
 
 const clone = <T>(value: T): T => {
@@ -109,6 +187,23 @@ const byteLength = (value: string): number => new TextEncoder().encode(value).le
  * saveGoldenPart — a replayed golden or a below-threshold stage logs no such line,
  * so the results screen can say what was really stored instead of assuming it.
  */
+export function inspectionForPipeline(
+  traces: readonly Pick<BuildTrace, 'context' | 'stages'>[] | undefined,
+  pipelineId: string,
+): ExtractionInspection | undefined {
+  const trace = (traces ?? []).find(t => t.context.pipelineId === pipelineId);
+  return trace?.stages.find(s => s.stage === 'extraction')?.inspection ?? undefined;
+}
+
+/** The extraction stage's card line for one pipeline's trace (null on older traces). */
+export function complexityLineForPipeline(
+  traces: readonly Pick<BuildTrace, 'context' | 'stages'>[] | undefined,
+  pipelineId: string,
+): { text: string; warn: boolean } | null {
+  const st = (traces ?? []).find(t => t.context.pipelineId === pipelineId)?.stages?.find(s => s.stage === 'extraction');
+  return st ? complexityCardLine(st.complexity, st.reliability) : null;
+}
+
 export function storedGoldenStages(trace: Pick<BuildTrace, 'events'>): BuildTraceStage[] {
   const stages: BuildTraceStage[] = [];
   for (const e of trace.events || []) {
@@ -226,7 +321,7 @@ export class TraceRecorder {
     this.event(stageFromMessage(message), kindFromMessage(message), message);
   }
 
-  recordStage(result: TraceableStageResult): void {
+  recordStage(result: TraceableStageResult, inspection?: ExtractionInspection): void {
     const stage: BuildTraceStageResult = {
       stage: result.stage,
       source: result.source,
@@ -236,11 +331,25 @@ export class TraceRecorder {
       stats: clone(result.stats),
       outputPreview: clone((result.out ?? []).slice(0, 3)),
       recordedAt: this.now().toISOString(),
+      // Only the extraction stage carries an inspection.
+      ...(result.stage === 'extraction' && inspection ? { inspection: clone(inspection) } : {}),
+      ...(result.stage === 'extraction' && result.complexity ? { complexity: clone(result.complexity) } : {}),
+      ...(result.stage === 'extraction' && result.reliability ? { reliability: clone(result.reliability) } : {}),
     };
     const index = this.trace.stages.findIndex(entry => entry.stage === stage.stage);
     if (index >= 0) this.trace.stages[index] = stage;
     else this.trace.stages.push(stage);
     this.event(stage.stage, 'score', `${stage.stage} selected ${stage.source}; score ${stage.score ?? 'N/A'} (${stage.band}).`);
+  }
+
+  /**
+   * Replace the extraction stage's inspection. Splunk TA pre-parse modes extract in the Shape stage
+   * (the TA's functions run after the destination metadata), so their sample values are inspected
+   * on the final output.
+   */
+  setExtractionInspection(inspection: ExtractionInspection): void {
+    const entry = this.trace.stages.find(s => s.stage === 'extraction');
+    if (entry) entry.inspection = clone(inspection);
   }
 
   complete(finalFunctions: unknown[]): void {

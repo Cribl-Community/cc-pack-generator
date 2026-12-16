@@ -19,7 +19,7 @@ import { handleSchematizer } from './scripts/schematizer.mjs'
 // @ts-ignore
 import { handleAiValidate, handleDetectSourcetype } from './scripts/ai-validate.mjs'
 // @ts-ignore
-import { handleListGroups, handleListPacks, handleListPackPipelines, handleGetPackPipeline } from './scripts/list-packs.mjs'
+import { handleListGroups, handleListPacks, handleListPackPipelines, handleGetPackPipeline, handleGetPackTa } from './scripts/list-packs.mjs'
 // @ts-ignore
 import { handleGetCreds, handleTestCreds, handleSaveCreds } from './scripts/cribl-auth.mjs'
 // @ts-ignore
@@ -309,6 +309,9 @@ export const deployApiPlugin = () => ({
     })
     server.middlewares.use('/api/pack-generator/pack-pipeline', (req: IncomingMessage, res: ServerResponse) => {
       void handleGetPackPipeline(req, res)
+    })
+    server.middlewares.use('/api/pack-generator/pack-ta', (req: IncomingMessage, res: ServerResponse) => {
+      void handleGetPackTa(req, res)
     })
     server.middlewares.use('/api/pack-generator/workers', (req: IncomingMessage, res: ServerResponse) => {
       void handleListWorkers(req, res)

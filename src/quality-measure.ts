@@ -17,6 +17,7 @@
  */
 import { scoreAuthoritative, type AuthoritativeScoreResult } from './pack-builder';
 import { extractSampleKeys } from './source-recognition';
+import type { NgsiemParser } from './ngsiem-parser';
 import { repairGuidanceFindings, type QualityScore } from './quality-stage';
 
 /**
@@ -119,6 +120,12 @@ export interface MeasureInput {
   lessons?: string[];
   missingFields?: string[];
   emptyFields?: string[];
+  /** The TA the pipeline was built from (splunk_ta only); absent for server-side scorers. */
+  splunkTa?: import('./splunk-ta').TaScoreContext | null;
+  /** The NG-SIEM custom parser behind a nextgen_parser pipeline; absent for server-side scorers. */
+  ngsiemParser?: NgsiemParser | null;
+  /** Spec 299: `usageRewriteFor(pipelineId, decision)` — non-null only for a `_usage_optimized` pipeline. */
+  verifiedRewrite?: ((line: string) => string) | null;
   /** The preview failed. Nothing below is a measurement. */
   error?: string;
 }
@@ -163,6 +170,10 @@ export function measureAuthoritative(input: MeasureInput): Measurement {
     rawEvents,
     outputEvents,
     aiScore: null,
+    // Absent and null mean the same to scoreAuthoritative ("TA cap not applied"), so pass it as-is.
+    splunkTa: input.splunkTa,
+    ...(input.ngsiemParser ? { ngsiemParser: input.ngsiemParser } : {}),
+    verifiedRewrite: input.verifiedRewrite,
   });
 
   const estimated = !auth.real && auth.scoreSource === 'ai';

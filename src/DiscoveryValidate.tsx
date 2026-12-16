@@ -9,10 +9,11 @@ import { placePicker } from './picker-placement';
 import { extractIntake } from './discovery-intake';
 import { demoFormatOptions, destFormatChoices, type DestFormatGroup } from './discovery-match';
 import {
-  aliasesToRemember, initValidation, lakeFormat, lakeIncluded, mergeAliases, reduceValidation, toDiscoveryValidation,
+  aliasesToRemember, initValidation, lakeFormat, lakeStorageNote, lakeIncluded, mergeAliases, reduceValidation, toDiscoveryValidation,
   validationBlockers, validationPlan, type DestRow, type SourceRow, type ValidationState,
 } from './discovery-validation';
-import { demoSeedFromPlan, type DemoSeed } from './discovery-demo-seed';
+import { demoSeedFromPlan, withOwnSamples, type DemoSeed } from './discovery-demo-seed';
+import { DemoSampleModal, type OwnSampleMeta } from './DemoSampleModal';
 import { DEMO_MAX_FORMATS, DEMO_MAX_SOURCES } from './demo-flow';
 import { FLOW_FORMATS, FLOW_SYSTEMS } from './flow-builder';
 import { lakeDatasetDecision } from './lake-dataset';
@@ -21,7 +22,7 @@ import { searchSupportedSourcetypes } from './pack-builder';
 import { aiSuggestDemoFormat, aiSuggestSourceForLabel, fetchReferenceAvailability, listLakeAndSearchDatasetIds } from './api';
 import { REFERENCE_SOURCES } from './discovery-match';
 import { getSupportedSourcetypeCatalog } from './source-recognition';
-import { createAutosaver, saveBoard, saveLibrary } from './whiteboard-store';
+import { createAutosaver, deleteBoardSample, loadBoardSample, saveBoard, saveLibrary } from './whiteboard-store';
 import type { WhiteboardDoc, WhiteboardLibV5 } from './whiteboard/types';
 
 const RETENTION_CHOICES = [7, 30, 90, 365];
@@ -151,12 +152,37 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
   };
   const docRef = useRef(board);
 
+  // The board's own samples (spec 296 Part A): metadata here, events in the board store.
+  // Only a board-based demo has somewhere to keep them; a hand-made demo (no board id) has none.
+  const [own, setOwn] = useState<Record<string, OwnSampleMeta>>({});
+  const [sampleFor, setSampleFor] = useState<string | null>(null);
+  const [sampleForRow, setSampleForRow] = useState<string | null>(null);
+  const pickKey = [...new Set(s.sources.flatMap(r => r.picks))].sort().join('\n');
+  useEffect(() => {
+    if (!board.id || !pickKey) return;
+    let cancelled = false;
+    void Promise.all(pickKey.split('\n').map(async st => [st, await loadBoardSample(board.id, st)] as const)).then(found => {
+      if (cancelled) return;
+      setOwn(prev => {
+        const next = { ...prev };
+        for (const [st, smp] of found) if (smp && !next[st]) next[st] = { ...smp.meta, eventCount: smp.kept ?? smp.events.length };
+        return next;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [board.id, pickKey]);
+  const clearOwnSample = async (st: string) => {
+    const r = await deleteBoardSample(board.id, st);
+    if (!r.ok) { onToast(`Your sample was not removed: ${r.message}`); return; }
+    setOwn(prev => { const next = { ...prev }; delete next[st]; return next; });
+  };
+
   const lakeAsked = useRef(false);
   useEffect(() => {
     if (lakeAsked.current || s.lake.available !== null || !s.dests.some(r => r.match.status === 'lake')) return;
     lakeAsked.current = true;
     listLakeAndSearchDatasetIds()
-      .then(ids => act({ type: 'lake-status', available: true, lakeIds: ids.lakeIds, searchIds: ids.searchIds, deletingIds: ids.deletingIds }))
+      .then(ids => act({ type: 'lake-status', available: true, lakeIds: ids.lakeIds, searchIds: ids.searchIds, deletingIds: ids.deletingIds, parquetIds: ids.parquetIds }))
       .catch(() => act({ type: 'lake-status', available: false, lakeIds: [], searchIds: [] }));
   }, [s.lake.available, s.dests]);
 
@@ -189,7 +215,7 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
       const r = await saveBoard(docRef.current, lib);
       if (!r.ok) { onToast(`Not saved: ${r.message}`); return; }
     }
-    onContinue(demoSeedFromPlan(plan, { id: board.id, prospect: s.prospect, fingerprint: s.fingerprint, ns }));
+    onContinue(withOwnSamples(demoSeedFromPlan(plan, { id: board.id, prospect: s.prospect, fingerprint: s.fingerprint, ns }), board.id ? own : null));
   };
 
   const sourceTone = (r: SourceRow): 'ok' | 'warn' | 'bad' | 'off' =>
@@ -235,10 +261,17 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
             <div className="wbv-build">
               {r.picks.map(p => {
                 const c = r.match.candidates.find(x => x.sourcetype === p);
-                const tier = c?.sample ?? (availability[p]?.hasSamples ? 'ready' : 'ai');
+                const mine = board.id ? own[p] : undefined;
+                const tier = mine ? 'own' : c?.sample ?? (availability[p]?.hasSamples ? 'ready' : 'ai');
                 return (
                   <span key={p} className="wbv-pick"><code>{p}</code>
-                    <span className={`wbv-tier ${tier}`}>{tier === 'ready' ? 'Sample ready' : 'AI-generated at deploy'}</span>
+                    <span className={`wbv-tier ${tier}`}>{mine ? `Your sample · ${mine.eventCount} event${mine.eventCount === 1 ? '' : 's'}` : tier === 'ready' ? 'Sample ready' : 'AI-generated at deploy'}</span>
+                    {board.id && (mine
+                      ? <>
+                          <button type="button" className="wbv-own" onClick={() => setSampleFor(p)}>Change</button>
+                          <button type="button" className="wbv-own" onClick={() => void clearOwnSample(p)}>Use reference instead</button>
+                        </>
+                      : <button type="button" className="wbv-own" onClick={() => setSampleFor(p)}>Use my own sample</button>)}
                     <button type="button" className="wbv-x" aria-label={`Remove ${p}`} onClick={() => act({ type: 'source-remove', key: r.key, sourcetype: p })}>&times;</button>
                   </span>
                 );
@@ -247,6 +280,9 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
                 <button type="button" className="wbv-add" aria-expanded={picking === r.key} onClick={() => setPicking(picking === r.key ? null : r.key)}>
                   {r.picks.length ? 'Add another' : r.match.status === 'transport' ? `Pick the source sent over ${r.label}` : `Choose the source for ${r.label}`}
                 </button>
+              )}
+              {board.id && !r.leftOut && r.picks.length === 0 && (
+                <button type="button" className="wbv-own" onClick={() => setSampleForRow(r.key)}>Use my own sample</button>
               )}
               {r.match.why && !r.leftOut && <span className={`wbv-why ${sourceTone(r)}`}>{r.match.why}</span>}
               {r.match.status === 'unresolved' && !r.leftOut && r.picks.length === 0 && aiBlock(r.key, () => void askSource(r), 'Ask AI for a match',
@@ -271,7 +307,7 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
         {s.dests.map(r => {
           const isLake = r.match.status === 'lake';
           const lakeOn = isLake && !r.leftOut && s.lake.available !== false;
-          const decision = lakeOn && s.lake.available ? lakeDatasetDecision(s.lake.datasetId, s.lake.retentionPeriodInDays, s.lake.lakeIds, s.lake.searchIds, s.lake.deletingIds) : null;
+          const decision = lakeOn && s.lake.available ? lakeDatasetDecision(s.lake.datasetId, s.lake.retentionPeriodInDays, s.lake.lakeIds, s.lake.searchIds, s.lake.deletingIds, 'json', 'json') : null;
           return (
             <div key={r.key} className={`wbv-row${r.leftOut || r.match.status === 'cribl' ? ' out' : ''}`}>
               <div className="wb-said">{r.label}{r.isNew && <span className="wbv-new">New since last check</span>}</div>
@@ -304,6 +340,8 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
                         : `The demo creates this dataset, a Cribl Lake destination in Stream and routes the ${FLOW_FORMATS[validationPlan(s).lake?.format || 'ocsf']?.label || 'OCSF'} copy of each source to it. Searchable at once as dataset="${s.lake.datasetId}". Kept when the demo is cleaned up, unless you choose to delete it.`}
                       {s.lake.dashboard && s.lake.available && decision?.ok && ' Then it builds a Cribl Search dashboard over the dataset, with KPIs the AI picks from the fields each source stores there.'}
                     </span>
+                    <span className="wbv-why">{lakeStorageNote(s).text}</span>
+                    {s.lake.available && lakeStorageNote(s).warning && <span className="wbv-why warn" role="status">{lakeStorageNote(s).warning}</span>}
                   </>
                 )}
                 {!isLake && r.match.status !== 'cribl' && !r.leftOut && (
@@ -348,6 +386,45 @@ function ValidateScreen({ board, lib, onBack, onContinue, onToast, intake, avail
         <button type="button" className="btn-secondary" onClick={() => { void saver.flush().then(() => onToast('Saved on the board')); }}>Save and finish later</button>
         <button type="button" className="btn-primary" disabled={blocked} onClick={() => void persistAndContinue()}>Continue to worker group</button>
       </div>
+
+      {board.id && sampleFor && (
+        // Stays open after a save, so its "Saved" and any trim notice ("Only the first N of M
+        // events…") are seen; the user closes it with ×.
+        // No `group`: this screen comes before the worker-group step, so the modal hides its
+        // worker-group/pack sample and live-capture tabs instead of listing `/m//system/samples`.
+        <DemoSampleModal key={sampleFor} open boardId={board.id} sourcetype={sampleFor}
+          liveCaptureAvailable={false}
+          destFormats={plan.formats}
+          onSwitch={(from, to) => {
+            // The validation reducer's existing remove + add, on the row(s) that picked `from`.
+            for (const row of s.sources.filter(r => r.picks.includes(from))) {
+              act({ type: 'source-remove', key: row.key, sourcetype: from });
+              if (!row.picks.includes(to)) act({ type: 'source-add', key: row.key, sourcetype: to });
+            }
+            setSampleFor(null);
+          }}
+          onClose={() => setSampleFor(null)}
+          onSaved={meta => { const st = sampleFor; setOwn(prev => ({ ...prev, [st]: meta })); }} />
+      )}
+
+      {board.id && sampleForRow && (
+        // A row with no match: the popup finds the source from the sample, adopting it adds the pick.
+        // Stays open after adopt so "Saved" and the trim notice are seen.
+        <DemoSampleModal key={`row:${sampleForRow}`} open boardId={board.id}
+          rowLabel={s.sources.find(r => r.key === sampleForRow)?.label}
+          liveCaptureAvailable={false}
+          destFormats={plan.formats}
+          onClose={() => setSampleForRow(null)}
+          onAdopt={(st, meta) => {
+            act({ type: 'source-add', key: sampleForRow, sourcetype: st });
+            setOwn(prev => ({ ...prev, [st]: meta }));
+          }}
+          onSaved={meta => {
+            const picks = s.sources.find(r => r.key === sampleForRow)?.picks ?? [];
+            const st = picks[picks.length - 1];
+            if (st) setOwn(prev => ({ ...prev, [st]: meta }));
+          }} />
+      )}
     </div>
   );
 }

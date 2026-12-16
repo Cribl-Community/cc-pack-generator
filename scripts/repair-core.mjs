@@ -30,6 +30,8 @@ import { QUALITY_MAX_ROUNDS, QUALITY_RETRY_FLOOR, repairRoundLimit } from '../sr
 import { publishGoldenDirect } from './golden-github.mjs';
 import { goldenVariantSourcetype, goldenWireFormatForSample } from '../src/golden-variant.ts';
 import { CRIBL_USER_EMAIL } from './cribl-auth.mjs';
+import { usageRewriteFor } from '../src/usage-pack.ts';
+import { usageGoldenRefusal } from '../src/usage-repair.ts';
 
 // Stamped on golden evidence and pool docs so a bad golden can be traced to the
 // build that admitted it.
@@ -102,7 +104,11 @@ async function scorePipeline(ev, deps = defaultDeps) {
   // ONE measurement, shared with the browser scorer (src/quality-measure.ts):
   // the same raw-key extraction, the same real/unmeasured rule and the same
   // repair guidance. A failed preview is UNSCORED — null, never 0 (Rule 32).
+  // Spec 299: the browser sends the verified usage decision (`usage_decision`);
+  // usageRewriteFor grants the raw-fidelity exception ONLY to a `_usage_optimized` id.
+  const verifiedRewrite = usageRewriteFor(ev.pipeline_id, ev.usage_decision);
   const measured = measureAuthoritative({
+    ...(verifiedRewrite ? { verifiedRewrite } : {}),
     destFormat: ev.dest_format,
     sourcetype: ev.sourcetype,
     rawEvents: report.rawEvents,
@@ -275,7 +281,16 @@ export async function runQualityFlow(ev, opts = {}, deps = defaultDeps) {
   // No golden image is ever kept for a pipeline scoring below the threshold.
   let stored = false;
   let storedValue = null;
-  if (!dryRun && !unresolved && bestReal && bestScore >= qualityThreshold && bestConf?.functions) {
+  // A score partly earned on destination_test lines (a custom parser's test
+  // cases, src/sample-provenance.ts) is not vendor evidence: no golden over it.
+  const destinationTests = Number(bestScored?.report?.destinationTestCount ?? first.report?.destinationTestCount) || 0;
+  // Spec 299: the `_usage_optimized` pipeline is consumer-derived — never a golden, never pooled.
+  const usageRefusal = usageGoldenRefusal(ev.pipeline_id, bestConf?.functions);
+  if (!dryRun && !unresolved && bestReal && bestScore >= qualityThreshold && bestConf?.functions && usageRefusal) {
+    log({ phase: 'store-skip', pipeline: ev.pipeline_id, reason: `golden refused: ${usageRefusal}` });
+  } else if (!dryRun && !unresolved && bestReal && bestScore >= qualityThreshold && bestConf?.functions && destinationTests > 0) {
+    log({ phase: 'store-skip', pipeline: ev.pipeline_id, reason: `golden refused: the score includes ${destinationTests} destination_test line(s) (parser test cases), which are not vendor evidence` });
+  } else if (!dryRun && !unresolved && bestReal && bestScore >= qualityThreshold && bestConf?.functions) {
     try {
       // The golden is filed under the sample's wire format (src/golden-variant.ts):
       // the caller's, else read off the events this pipeline was just scored on.
@@ -376,9 +391,11 @@ export async function handleRepairQuality(req, res, deps = defaultHandlerDeps) {
   const emit = (obj) => { try { res.write(JSON.stringify(obj) + '\n'); } catch { /* ignore */ } };
   try {
     const { workerGroup, packId, pipelineId, sourcetype, destFormat, sampleName, qualityThreshold, repairModel,
-      shareGoldens, goldenRepo, goldenBranch, deferCommit, dryRun, wireFormat, sampleTier, syntheticCount } = JSON.parse(body || '{}');
+      shareGoldens, goldenRepo, goldenBranch, deferCommit, dryRun, wireFormat, sampleTier, syntheticCount, usageDecision } = JSON.parse(body || '{}');
     const ev = { worker_group: workerGroup, pack_id: packId, pipeline_id: pipelineId, sourcetype, dest_format: destFormat, sample_name: sampleName,
       ...(wireFormat ? { wire_format: wireFormat } : {}),
+      // Spec 299: the verified usage plan, so a `_usage_optimized` pipeline is not scored as a fidelity break.
+      ...(usageDecision && typeof usageDecision === 'object' ? { usage_decision: usageDecision } : {}),
       // Sample provenance from the browser's registry (src/sample-provenance.ts):
       // this process cannot see where the sample came from.
       ...(sampleTier ? { sample_store_tier: sampleTier } : {}),

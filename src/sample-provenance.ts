@@ -144,6 +144,110 @@ export function describeSampleProvenance(sample: string | readonly unknown[] | n
   return { sampleTier: tier, syntheticCount: tier ? synthetic.size : null };
 }
 
+// ---------------------------------------------------------------------------
+// destination_test — a destination's own test cases riding along in a sample.
+//
+// A custom NG-SIEM parser ships test cases (raw lines + expected fields). They
+// are appended to the pack's sample so Score and Batch check also run against
+// them, but they are the DESTINATION's examples, never real vendor lines: no
+// golden may count them as evidence, and nothing may publish them to the samples
+// pool. Unlike the registry above, this mark must survive a process boundary
+// (the pack sample is stored in Cribl and read back by the validator; the pool
+// publisher is its own CLI), so it is carried ON the event itself, as the
+// `__provenance` field of the stored sample event — and recognised again from a
+// serialised line of such an event. Recognition is by data, never by memory.
+// ---------------------------------------------------------------------------
+
+/** The provenance kind of a destination's own test-case line. */
+export const DESTINATION_TEST_PROVENANCE = 'destination_test' as const;
+/** Where a sample event came from: the source itself, or a destination's test case. */
+export type SampleEventProvenance = 'sample' | typeof DESTINATION_TEST_PROVENANCE;
+/** The event field that carries the mark (an internal `__` field: never output). */
+export const PROVENANCE_FIELD = '__provenance' as const;
+/** At most this many test cases ride along — they must not swamp the real sample. */
+export const MAX_DESTINATION_TEST_EVENTS = 8;
+
+export interface DestinationTestEvent { _raw: string; _time: number; __provenance: typeof DESTINATION_TEST_PROVENANCE }
+
+/** A test-case line as a sample event, marked `destination_test`. Blank, duplicate and over-cap lines are dropped. */
+export function destinationTestEvents(raws: readonly unknown[] | null | undefined, nowSec: number = Date.now() / 1000): DestinationTestEvent[] {
+  const seen = new Set<string>();
+  const out: DestinationTestEvent[] = [];
+  for (const r of raws || []) {
+    const raw = typeof r === 'string' ? r.trim() : '';
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push({ _raw: raw, _time: nowSec, [PROVENANCE_FIELD]: DESTINATION_TEST_PROVENANCE });
+    if (out.length >= MAX_DESTINATION_TEST_EVENTS) break;
+  }
+  return out;
+}
+
+/** The provenance of one sample event, read from the event (or its serialised line). */
+export function sampleEventProvenance(evt: unknown): SampleEventProvenance {
+  let rec: unknown = evt;
+  if (typeof evt === 'string') {
+    if (!evt.includes(DESTINATION_TEST_PROVENANCE)) return 'sample';
+    const s = evt.trim();
+    if (!s.startsWith('{')) return 'sample';
+    try { rec = JSON.parse(s); } catch { return 'sample'; }
+  }
+  return rec && typeof rec === 'object' && (rec as Record<string, unknown>)[PROVENANCE_FIELD] === DESTINATION_TEST_PROVENANCE
+    ? DESTINATION_TEST_PROVENANCE : 'sample';
+}
+
+/** True for a destination_test event — never a real vendor line. */
+export function isDestinationTestEvent(evt: unknown): boolean {
+  return sampleEventProvenance(evt) === DESTINATION_TEST_PROVENANCE;
+}
+
+/** The events with every destination_test event removed (what may be persisted as, or published as, real lines). */
+export function withoutDestinationTestEvents<T>(events: readonly T[] | null | undefined): T[] {
+  return (events || []).filter(e => !isDestinationTestEvent(e));
+}
+
+/** The sample's own events followed by the parser's test cases, marked `destination_test`. */
+export function appendDestinationTestEvents<T>(sample: readonly T[], raws: readonly unknown[] | null | undefined, nowSec?: number): (T | DestinationTestEvent)[] {
+  const own = new Set(sample.map(e => (typeof e === 'string' ? e : (e as { _raw?: unknown })?._raw)).filter(r => typeof r === 'string').map(r => String(r).trim()));
+  // A test line identical to a real sample line is already measured, as a real line.
+  return [...sample, ...destinationTestEvents((raws || []).filter(r => typeof r !== 'string' || !own.has(r.trim())), nowSec)];
+}
+
+/**
+ * The `_raw` lines a scorer reads from a stored sample: the first `cap` real
+ * events plus every destination_test event (so a cap on the real sample never
+ * cuts the test cases off), and how many of them are destination tests.
+ */
+const rawOf = (e: unknown): string => (e && typeof e === 'object' && (e as { _raw?: unknown })._raw != null
+  ? String((e as { _raw: unknown })._raw) : (typeof e === 'string' ? e : JSON.stringify(e)));
+
+export function scoringSampleRaws(events: readonly unknown[] | null | undefined, cap = 8): { raws: string[]; destinationTestCount: number } {
+  const list = events || [];
+  const real = list.filter(e => !isDestinationTestEvent(e)).slice(0, cap).map(rawOf).filter(Boolean);
+  const tests = list.filter(isDestinationTestEvent).slice(0, MAX_DESTINATION_TEST_EVENTS).map(rawOf).filter(Boolean);
+  return { raws: [...real, ...tests], destinationTestCount: tests.length };
+}
+
+/**
+ * What an AI validator may be shown: the real sample events and the outputs THEY produced. Never a
+ * destination_test line (a customer's parser test case, spec 298 Privacy: "test strings never go
+ * into AI prompts") and never the output a test line produced. Outputs are dropped by position when
+ * the preview returned one event per stored event, and by `_raw` in every case (a passthrough or
+ * raw-fidelity pipeline carries the test line in `_raw`). Deterministic scoring keeps using
+ * scoringSampleRaws, which does include the test cases.
+ */
+export function aiValidationView<O>(
+  events: readonly unknown[] | null | undefined, outputs: readonly O[] | null | undefined, cap = 8,
+): { inputs: string[]; outputs: O[] } {
+  const list = events || [];
+  const outs = outputs || [];
+  const testRaws = new Set(list.filter(isDestinationTestEvent).map(e => rawOf(e).trim()));
+  const inputs = list.filter(e => !isDestinationTestEvent(e)).map(rawOf).filter(Boolean).slice(0, cap);
+  const byPosition = outs.length === list.length ? outs.filter((_, i) => !isDestinationTestEvent(list[i])) : [...outs];
+  const safe = byPosition.filter(o => !testRaws.has(String((o as { _raw?: unknown } | null)?._raw ?? '').trim()));
+  return { inputs, outputs: safe.slice(0, cap) };
+}
+
 /** Test seam: forget everything. */
 export function resetSampleProvenance(): void {
   batches.length = 0;

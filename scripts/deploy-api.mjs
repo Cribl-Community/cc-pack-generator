@@ -5,6 +5,7 @@ import { getLookupsForSourcetype } from './lookup-bundler.mjs';
 import { invalidateSampleCache } from './sample-cache.mjs';
 import { normalizeRouteFinality, packRoutesFromRouteYml } from '../src/route-model.ts';
 import { vendorSampleEvent } from '../src/sample-lift.ts';
+import { usageDeployParts } from '../src/usage-pack.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -58,6 +59,44 @@ export async function handleDeploy(req, res) {
     const headers = {
       'Authorization': `Bearer ${token}`,
       'Content-Type': 'application/json',
+    };
+
+    // Usage optimization (mirror of src/api.ts deploy()): the optional
+    // `<base>_usage_optimized` pipeline, the id the route must name, and its
+    // conf.yml for the .crbl. Without payload.usageOptimized this is a no-op:
+    // routePipelineId === pipelineId, no extra pipelines, no extra files.
+    const usage = usageDeployParts(payload);
+    const usagePackPath = String(packId || '').toLowerCase();
+    const writeUsagePipelines = async (createFirst) => {
+      for (const p of usage.extraPipelines) {
+        const base = `${CRIBL_ORG}/api/v1/m/${workerGroup}/p/${usagePackPath}/pipelines`;
+        const body = JSON.stringify({ id: p.id, conf: p.conf });
+        let resp;
+        if (createFirst) {
+          resp = await fetchRetry(base, { method: 'POST', headers, body });
+          if (!resp.ok) {
+            const errText = await resp.text();
+            if (resp.status !== 409 && !/already exists/i.test(errText)) {
+              throw new Error(`Optimized pipeline create failed (${resp.status}): ${errText}`);
+            }
+            resp = await fetchRetry(`${base}/${p.id}`, { method: 'PATCH', headers, body });
+          }
+        } else {
+          resp = await fetchRetry(`${base}/${p.id}`, { method: 'PATCH', headers, body });
+          if (resp.status === 404) resp = await fetchRetry(base, { method: 'POST', headers, body });
+        }
+        if (!resp.ok) throw new Error(`Optimized pipeline push failed (${resp.status}): ${await resp.text()}`);
+        // Same read-after-write poll as the base pipeline: the route PATCH must
+        // not validate before the leader lists the new pipeline.
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const chk = await fetch(base, { headers });
+          if (chk.ok) {
+            const ids = ((await chk.json())?.items || []).map((x) => x.id);
+            if (ids.includes(p.id)) break;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
     };
 
     // Build datagen files if requested
@@ -116,7 +155,7 @@ export async function handleDeploy(req, res) {
       // "Invalid Pipeline ID". Rewrite the route's pipeline: to the real id.
       let effectiveRouteYml = routeYml;
       if (typeof routeYml === 'string' && pipelineId) {
-        effectiveRouteYml = routeYml.replace(/^(\s*pipeline:\s*).+$/m, `$1${pipelineId}`);
+        effectiveRouteYml = routeYml.replace(/^(\s*pipeline:\s*).+$/m, `$1${usage.routePipelineId}`);
       }
 
       // Create pack via tar upload — build .crbl in memory
@@ -125,6 +164,7 @@ export async function handleDeploy(req, res) {
         packId, pipelineId, packageJson, routeYml: effectiveRouteYml, pipelineYml,
         sampleId: payload.sampleId, samplesYml: payload.samplesYml, sampleData: payload.sampleData,
         readme, datagenConf, datagenData, datagenFileName, breakerYml: payload.breakerYml,
+        extraFiles: [...(payload.taFiles || []), ...usage.extraFiles],
       });
 
       const uploadResp = await fetchRetry(`${CRIBL_ORG}/api/v1/m/${workerGroup}/packs?filename=${packId}.crbl`, {
@@ -236,6 +276,7 @@ export async function handleDeploy(req, res) {
         }
         await new Promise((r) => setTimeout(r, 1000));
       }
+      await writeUsagePipelines(true);
     } else {
       // PATCH updates the pipeline created by .crbl import
       let pipelineResp = await fetchRetry(`${CRIBL_ORG}/api/v1/m/${workerGroup}/p/${packId}/pipelines/${pipelineId}`, {
@@ -259,7 +300,8 @@ export async function handleDeploy(req, res) {
       // pack, and then the upload does not replace it: the OLD route table stays.
       // Write route.yml's routes explicitly so 'new' always ends with exactly
       // the caller's table (seLab 2026-10-02: the demo packs kept `true`).
-      const packRoutes = typeof routeYml === 'string' ? packRoutesFromRouteYml(routeYml, pipelineId) : [];
+      await writeUsagePipelines(false);
+      const packRoutes = typeof routeYml === 'string' ? packRoutesFromRouteYml(routeYml, usage.routePipelineId) : [];
       if (packRoutes.length) await patchPackRoutes(packRoutes);
     }
 
@@ -290,23 +332,27 @@ export async function handleDeploy(req, res) {
       } catch { /* if we can't list, don't prune (fail open) */ }
       if (validPipelineIds) {
         const before = existingRoutes.length;
-        existingRoutes = existingRoutes.filter((r) => !r?.pipeline || validPipelineIds.has(r.pipeline) || r.pipeline === pipelineId);
+        // Keep the pipelines this call just wrote (base + optimized) even when the
+        // listing still lags them.
+        const justWritten = new Set([pipelineId, usage.routePipelineId, ...usage.extraPipelines.map((p) => p.id)]);
+        existingRoutes = existingRoutes.filter((r) => !r?.pipeline || validPipelineIds.has(r.pipeline) || justWritten.has(r.pipeline));
         if (existingRoutes.length !== before) {
           console.warn(`[deploy] pruned ${before - existingRoutes.length} route(s) referencing a missing pipeline in ${packId}`);
         }
       }
 
+      const routePipelineId = usage.routePipelineId;
       const newRoute = {
-        id: pipelineId,
-        name: `${pipelineId} Route`,
+        id: routePipelineId,
+        name: `${routePipelineId} Route`,
         // Positional — normalizeRouteFinality below owns this value for the whole
         // table. This handler used to hardcode `true` and ignore payload.routeFinal
         // (which the iframe path honours), so every multi-pipeline pack deployed
         // from standalone got a first route that swallowed the event.
         final: true,
         disabled: false,
-        pipeline: pipelineId,
-        description: `Route for ${pipelineId}`,
+        pipeline: routePipelineId,
+        description: `Route for ${routePipelineId}`,
         enableOutputExpression: false,
         filter: payload.routeFilter || `sourcetype=='${payload.sourcetype || 'unknown'}'`,
         clones: [],
@@ -314,7 +360,10 @@ export async function handleDeploy(req, res) {
       };
 
       // Don't duplicate a route for this pipeline if one already exists.
-      const deduped = existingRoutes.filter((r) => r?.id !== pipelineId && r?.pipeline !== pipelineId);
+      // With the optimized pipeline selected, the base pipeline's own route is
+      // replaced too — one route per deployed pipeline pair.
+      const routeIds = new Set([pipelineId, routePipelineId]);
+      const deduped = existingRoutes.filter((r) => !routeIds.has(r?.id) && !routeIds.has(r?.pipeline));
       // Only the LAST route may be final — see src/route-model.ts. The appended
       // route goes last, so every route above it is opened up, including ones a
       // previous add-pipeline call (or the pack's own route.yml) wrote as final.

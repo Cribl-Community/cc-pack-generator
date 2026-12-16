@@ -102,7 +102,9 @@ export async function handleListLakeDatasets(req, res) {
     // target a real customer dataset, not the stock/system ones.
     const datasets = (data.items || [])
       .filter(d => { const id = String(d.id || ''); return !id.startsWith('default_') && !id.startsWith('cribl_'); })
-      .map(d => ({ id: d.id, description: d.description || '' }));
+      // The storage format decides the demo's Lake output format (spec 296 Part C);
+      // Lake omits it on older datasets, which are JSON.
+      .map(d => ({ id: d.id, description: d.description || '', format: d.format === 'parquet' ? 'parquet' : 'json' }));
     sendJson(res, 200, { datasets });
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Failed to list Lake datasets' });
@@ -236,17 +238,36 @@ export async function handleListOutputs(req, res) {
 // Reuse an existing output targeting the dataset if present, else create one.
 export async function handleEnsureLakeOutput(req, res) {
   try {
-    const { group, datasetId } = await readBody(req);
+    const body = await readBody(req);
+    const { group, datasetId } = body;
+    const format = body.format === 'parquet' ? 'parquet' : 'json';
     if (!group || !datasetId) return sendJson(res, 400, { error: 'group and datasetId required' });
     const token = await getToken();
     const headers = authHeaders(token);
 
     const listResp = await fetch(`${CRIBL_ORG}/api/v1/m/${group}/system/outputs`, { headers });
     const listData = await listResp.json();
-    const existing = (listData.items || []).find(o => o.type === 'cribl_lake' && o.destPath === datasetId);
+    const items = listData.items || [];
+    // Reused only when it targets the dataset AND stores in the dataset's format.
+    const existing = items.find(o => o.type === 'cribl_lake' && o.destPath === datasetId && (o.format || 'json') === format);
     if (existing) return sendJson(res, 200, { outputId: existing.id, created: false });
 
     const outputId = `demo_lake_${datasetId}`.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    // gzip only for JSON (Parquet compresses internally).
+    const formatFields = format === 'json' ? { format, compress: 'gzip' } : { format };
+    // Our own demo_lake_<ds> with the wrong format is PATCHed: it is ours, and the dataset decides.
+    // Anyone else's mismatched output is left alone.
+    const own = items.find(o => o.id === outputId && o.type === 'cribl_lake');
+    if (own) {
+      const fixed = { ...own, destPath: datasetId, ...formatFields };
+      if (!('compress' in formatFields)) delete fixed.compress;
+      const patchResp = await fetch(`${CRIBL_ORG}/api/v1/m/${group}/system/outputs/${encodeURIComponent(outputId)}`, {
+        method: 'PATCH', headers, body: JSON.stringify(fixed),
+      });
+      if (!patchResp.ok) return sendJson(res, patchResp.status, { error: `Failed to update Lake output: ${(await patchResp.text()).slice(0, 300)}` });
+      return sendJson(res, 200, { outputId, created: false, updated: true });
+    }
+
     const createResp = await fetch(`${CRIBL_ORG}/api/v1/m/${group}/system/outputs`, {
       method: 'POST',
       headers,
@@ -254,8 +275,7 @@ export async function handleEnsureLakeOutput(req, res) {
         id: outputId,
         type: 'cribl_lake',
         destPath: datasetId,
-        format: 'json',
-        compress: 'gzip',
+        ...formatFields,
         awsAuthenticationMethod: 'auto',
         systemFields: ['cribl_pipe'],
       }),
@@ -294,7 +314,8 @@ export async function handleLakeDatasetIds(req, res) {
     const deletingIds = all.filter(d => d.deletionStartedAt).map(d => String(d.id));
     const sresp = await fetch(`${CRIBL_ORG}/api/v1/m/default_search/search/datasets?offset=0&limit=1000`, { headers });
     const searchIds = sresp.ok ? ((await sresp.json()).items || []).map(d => String(d.id || '')).filter(Boolean) : [];
-    sendJson(res, 200, { lakeIds, searchIds, deletingIds });
+    const parquetIds = all.filter(d => d.format === 'parquet').map(d => String(d.id));
+    sendJson(res, 200, { lakeIds, searchIds, deletingIds, parquetIds });
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Failed to list Lake datasets' });
   }
@@ -302,20 +323,26 @@ export async function handleLakeDatasetIds(req, res) {
 
 export async function handleEnsureLakeDataset(req, res) {
   try {
-    const { id, retentionPeriodInDays } = await readBody(req);
+    const { id, retentionPeriodInDays, format: wanted } = await readBody(req);
     if (!id || !/^[A-Za-z0-9_]{1,512}$/.test(id)) return sendJson(res, 400, { error: 'A dataset id of letters, digits and underscores is required' });
+    const format = wanted === 'parquet' ? 'parquet' : 'json';
+    // Lake omits format on older datasets, which are JSON. An existing dataset's format wins.
+    const formatOf = d => (d?.format === 'parquet' ? 'parquet' : 'json');
     const headers = authHeaders(await getToken());
     const existing = (await lakeDatasets(headers)).find(d => d.id === id);
     if (existing?.deletionStartedAt) return sendJson(res, 409, { error: `Lake dataset ${id} is being deleted. Cribl can take several minutes to finish; pick another id to go on now.` });
-    if (existing) return sendJson(res, 200, { id, created: false });
-    const body = { id, description: 'Demo dataset (Pack Generator)', retentionPeriodInDays: Number(retentionPeriodInDays) || 30, format: 'json' };
+    if (existing) return sendJson(res, 200, { id, created: false, format: formatOf(existing) });
+    const body = { id, description: 'Demo dataset (Pack Generator)', retentionPeriodInDays: Number(retentionPeriodInDays) || 30, format };
     const resp = await fetch(`${CRIBL_ORG}${LAKE_DATASETS}`, { method: 'POST', headers, body: JSON.stringify(body) });
     if (!resp.ok) {
       const txt = await resp.text();
-      if (resp.status === 409 || txt.includes('already exists')) return sendJson(res, 200, { id, created: false });
+      if (resp.status === 409 || txt.includes('already exists')) {
+        const again = await lakeDatasets(headers).catch(() => []);
+        return sendJson(res, 200, { id, created: false, format: formatOf(again.find(d => d.id === id)) });
+      }
       return sendJson(res, resp.status, { error: `Failed to create Lake dataset: ${txt.slice(0, 300)}` });
     }
-    sendJson(res, 200, { id, created: true });
+    sendJson(res, 200, { id, created: true, format });
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Failed to create the Lake dataset' });
   }

@@ -14,6 +14,7 @@ import { isEmptyEvent, splitNonEvents } from './sample-gate';
 import { buildSampleExtensionPrompt, renderVerificationFeedback, stripAiReasoning, verifyGeneratedSample, type SampleVerification } from './sample-library';
 import { repairDelimitedSerde } from './extraction-delimiter';
 import { optimizationGuidance } from './optimization-knowledge';
+import { capParseExamples, PARSE_EXAMPLES_MAX_CHARS } from './golden-neighbours';
 import {
   aiRequestTimeoutMs, aiTimeoutError, assertStageLive, backendStageSignal_, describeProxyTimeout,
   isProxyTimeout, sampleGenerationPlan, stageAbortError,
@@ -1251,11 +1252,15 @@ Patterns:
 Do NOT parse, normalize, or drop _raw. Do NOT build CIM/OCSF/CEF output. Values must be valid Cribl eval expressions.`,
 };
 
-export async function aiGenerateParse(sourcetype: string, sampleSnippet: string, onProgress?: AiProgressCallback, guidance?: string): Promise<{ functions: any[] } | null> {
+export async function aiGenerateParse(sourcetype: string, sampleSnippet: string, onProgress?: AiProgressCallback, guidance?: string, examples?: string): Promise<{ functions: any[] } | null> {
   onProgress?.('researching', `Analyzing ${sourcetype} log format...`);
   const guidancePrompt = guidance?.trim()
     ? `\n\nOPERATOR GUIDANCE (must honour unless it would break Cribl eval rules):\n${guidance.trim()}`
     : '';
+  // Reference parsers (spec 295): their own block AFTER the guidance, never
+  // under its header — evidence the model may ignore, not an instruction.
+  const cappedExamples = capParseExamples(examples, PARSE_EXAMPLES_MAX_CHARS);
+  const examplesPrompt = cappedExamples ? `\n\n${cappedExamples}` : '';
 
   const systemPrompt = `You are an expert at building Cribl Stream pipeline parse functions. Given sample log events, generate the correct Cribl pipeline functions to extract structured fields from _raw.
 
@@ -1304,7 +1309,7 @@ Rules:
 
 Sample events (first lines from _raw):
 ${sampleSnippet}
-${guidancePrompt}
+${guidancePrompt}${examplesPrompt}
 
 Analyze the format and generate the minimal set of Cribl pipeline functions needed to parse these events into structured fields.`;
 

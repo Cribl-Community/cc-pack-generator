@@ -664,6 +664,8 @@ export interface QualitySettings {
    * Defaults OFF; scoring is unaffected (null/blank already count as unfilled).
    */
   dropEmptyJsonFields: boolean;
+  /** Show the AI up to 3 verified bundled-golden pipelines from similar sources. Default off. */
+  neighbourExamples: boolean;
   /**
    * Show "Whiteboards & demos" under Tools in the rail — for Cribl and partner teams,
    * not customers. Absent = not decided yet: the app turns it on by itself once when
@@ -721,6 +723,7 @@ function getDefaultQualitySettings(): QualitySettings {
     // VITE_REQUIRE_SANITISED_SAMPLES=true to default it on for a build.
     requireSanitisedSamples: viteEnv('VITE_REQUIRE_SANITISED_SAMPLES') === 'true',
     dropEmptyJsonFields: false,
+    neighbourExamples: false,
   };
 }
 

@@ -36,6 +36,8 @@
 import { isStageAbortError } from './ai-budget';
 import type { AuthoritativeScoreResult } from './pack-builder';
 import { rawFidelityIssues } from './raw-fidelity';
+import type { NgsiemParser } from './ngsiem-parser';
+import { isUsageOptimizedPipeline } from './usage-repair';
 
 /** Below this, a round that improved the score is worth trying again. */
 export const QUALITY_RETRY_FLOOR = 70;
@@ -108,6 +110,15 @@ export interface QualityPipelineRef {
    */
   sampleTier?: string;
   sourceMode?: string;
+  /** The TA behind a splunk_ta pipeline (browser scorer only; never sent to the backend). */
+  splunkTa?: import('./splunk-ta').TaScoreContext | null;
+  /** The NG-SIEM custom parser behind a nextgen_parser pipeline (browser scorer only; never sent to the backend). */
+  ngsiemParser?: NgsiemParser | null;
+  /**
+   * Spec 299: the verified usage rewrite (`usageRewriteFor(pipelineId, decision)`, src/usage-pack.ts),
+   * set by the caller ONLY for a `<base>_usage_optimized` pipeline (browser scorer only).
+   */
+  usageRewrite?: ((line: string) => string) | null;
 }
 
 /** One authoritative measurement of a live pipeline. AI findings are advisory. */
@@ -372,9 +383,11 @@ async function measure(ops: QualityOperations, ref: QualityPipelineRef): Promise
     // ran out of invocation. Treating that as "unmeasurable" would burn the
     // row's budget and walk on into work the runner has already written off.
     if (isStageAbortError(error instanceof Error ? error.message : error)) throw error;
-    return { score: null, real: false, error: error instanceof Error ? error.message : String(error) };
+    return { score: null, real: false, error: msgOf(error) };
   }
 }
+
+const msgOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
  * Score the live pipeline and stop. THE read-only operation, used both by the
@@ -441,7 +454,7 @@ export async function runOneRepairRound(input: QualityStageInput): Promise<Quali
     // Same exception as `measure`: an aborted stage unwinds, it does not spend
     // a round.
     if (isStageAbortError(error instanceof Error ? error.message : error)) throw error;
-    outcome = { ok: false, error: error instanceof Error ? error.message : String(error), threw: true };
+    outcome = { ok: false, error: msgOf(error), threw: true };
   }
 
   if (!outcome.ok) {
@@ -484,8 +497,7 @@ async function runRepairRescore(input: QualityStageInput): Promise<QualityTransi
   const bestScore = input.artifact.bestScore ?? 0;
 
   const rollback = async (artifact: QualityArtifact): Promise<QualityArtifact> => {
-    if (!artifact.bestConf) return { ...artifact, liveIsBest: true };
-    await ops.patchConf(ref, artifact.bestConf);
+    if (artifact.bestConf) await ops.patchConf(ref, artifact.bestConf);
     return { ...artifact, liveIsBest: true };
   };
 
@@ -576,15 +588,16 @@ export async function finalizeRepairStage(input: QualityStageInput): Promise<Qua
   }
 
   const functions = artifact.bestConf?.functions;
+  // Spec 299: a `_usage_optimized` pipeline drops keys from one customer's searches — never a golden, never pooled.
   if (artifact.real && artifact.bestScore != null && artifact.bestScore >= threshold
-      && Array.isArray(functions) && functions.length > 0) {
+      && Array.isArray(functions) && functions.length > 0 && !isUsageOptimizedPipeline(ref.pipelineId)) {
     try {
       await ops.saveGolden(ref, { functions, score: artifact.bestScore, report: artifact.report });
       artifact = { ...artifact, stored: true, storedValue: artifact.bestScore };
       log?.(`Stored ${ref.sourcetype}::${ref.destFormat} to golden (${artifact.bestScore}/100).`);
     } catch (error) {
       // Knowledge is a by-product; a store that fails must not fail the row.
-      log?.(`Golden store skipped: ${error instanceof Error ? error.message : String(error)}`);
+      log?.(`Golden store skipped: ${msgOf(error)}`);
     }
   }
 

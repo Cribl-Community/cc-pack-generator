@@ -1387,9 +1387,12 @@ test('sourcetype detection tries local recognition before any model', () => {
   /* This runs the instant a sample loads, which makes it the earliest point at which raw
      events could leave the browser. Asking a model to name a format the repo can already
      recognise was always the wrong order. */
+  // The tiers live in the ONE shared detector the wizard (and the demo popup) call.
   const app = read('src/App.tsx');
   const fn = app.slice(app.indexOf('const detectSourcetype = async'));
-  const body = fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype'));
+  assert.ok(fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype')).includes('detectSourcetypeFromSample('), 'the wizard calls the shared detector');
+  const shared = read('src/sample-sourcetype-detect.ts');
+  const body = shared.slice(shared.indexOf('export async function detectSourcetypeFromSample'));
   const localAt = body.indexOf('matchDatatypeParserBySample');
   const aiAt = body.indexOf('detectSourcetypeApi');
   assert.ok(localAt > 0, 'the offline recogniser is used');
@@ -1403,13 +1406,18 @@ test('un-sanitised customer events are never sent for sourcetype detection', () 
      that happened first. */
   const app = read('src/App.tsx');
   const fn = app.slice(app.indexOf('const detectSourcetype = async'));
-  const body = fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype'));
+  const wizard = fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype'));
+  assert.ok(wizard.includes('detectSourcetypeFromSample('), 'the wizard calls the shared detector');
+  assert.match(wizard, /sourceMode: opts\.sourceMode \?\? state\.sourceMode/, 'with its source mode');
+  assert.match(wizard, /sanitised: !!\(opts\.sanitised \?\? state\.sampleSanitised\)/, 'and its sanitised flag');
+  const shared = read('src/sample-sourcetype-detect.ts');
+  const body = shared.slice(shared.indexOf('export async function detectSourcetypeFromSample'));
   const gateAt = body.indexOf('sampleNeedsSanitising');
   const aiAt = body.indexOf('await detectSourcetypeApi');
   assert.ok(gateAt > 0, 'the guard is consulted');
   assert.ok(gateAt < aiAt, 'before the provider call, not after');
   assert.match(body, /requireSanitisedSamples/, 'and it honours the policy setting');
-  assert.match(body, /were NOT sent to the AI provider/, 'and says so, where it can be acted on');
+  assert.match(shared, /were NOT sent to the AI provider/, 'and says so, where it can be acted on');
 
   // Every ingestion path passes its own source mode, because state is a tick behind.
   for (const mode of ['upload', 'live-capture', 'existing', 'paste']) {

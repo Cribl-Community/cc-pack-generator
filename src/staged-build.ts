@@ -26,12 +26,15 @@ import {
   logPipelineScore, observeGolden, patchPipeline, previewPipeline, publishGoldenPart, saveGoldenPart,
   schematizerMapping,
 } from './api';
-import { goldenServingDecision, storedTrustState } from './golden-trust';
+import { goldenServingDecision, storedTrustState, goldenFunctionsHash } from './golden-trust';
+import { findNeighbours, neighbourExamplesPrompt, type NeighbourIndexEntry } from './golden-neighbours';
+import { getRunMode } from './run-mode';
 import { liftCriblEventSample } from './sample-lift';
 import { buildGoldenEvidence } from './golden-evidence';
-import { describeSampleProvenance } from './sample-provenance';
+import { appendDestinationTestEvents, describeSampleProvenance, type DestinationTestEvent } from './sample-provenance';
 import { isStageAbortError, stageAbortError } from './ai-budget';
-import { TraceRecorder, type BuildTrace } from './build-trace';
+import { TraceRecorder, complexityForTrace, reliabilityForTrace, type BuildTrace, type TraceComplexity, type TraceReliability } from './build-trace';
+import { inspectExtraction, type ExtractionInspection } from './extraction-inspector';
 import { functionComposition, functionCompositionTelemetry } from './function-composition';
 import { auditCefFormat } from './cef-format';
 import { auditRawFidelity, rawFidelityIssues } from './raw-fidelity';
@@ -46,6 +49,7 @@ import { KNOWN_PARSER_SOURCETYPES } from './pack-orchestrator';
 import { aiSampleRefusal, aiSampleSnippet, UnsanitisedSampleError } from './sample-sanitise';
 import { goldenWireFormatForSample } from './golden-variant';
 import { dropUnreachableCefBranches } from './source-recognition';
+import { auditExtractionReliability, complexityGuidance, complexityReason, mergeParseGuidance, planExtraction, plannedLabel, preferCandidate, RELIABILITY_ELIGIBLE_FLOOR, scoreExtractionComplexity, type ExtractionComplexity, type ReliabilityAudit } from './extraction-complexity';
 import {
   buildAiMappingFunctions, buildGoldenFormatMapping, buildPackReadme, buildXsiamTagging,
   capMappingScore, concretizeAsimFormat, concretizeCimFormat, concretizeOcsfFormat,
@@ -54,9 +58,9 @@ import {
   getParserFieldNames, getParserForSourcetype,
   getSampleName, goldenPathMatchesSample, hasGoldenFormatPath, isCefFormat, isCimFormat, isOcsfFormat,
   isNextGenRawFidelityFormat, isOcsfScoredFormat, isWindowsCodeFamily, nextGenRawRestoreFunction, nextGenRawSnapshotFunction, ocsfStructuralAudit, preferNativeVocabularyValues, preserveNativeVocabularyValues,
-  canonicalizeSourcetype, recognizeSourcetype, resolveOutputSourcetype, sampleFingerprint, sourceNativeSplunkSource, sampleMatchesSourceExpectation, sanitizeCriblFunctions, withJsonEmptyFieldFilter,
+  canonicalizeSourcetype, recognizeSourcetype, resolveOutputSourcetype, sampleFingerprint, sourceNativeSplunkSource, sampleMatchesSourceExpectation, sanitizeCriblFunctions, withJsonEmptyFieldFilter, cleanAccessorPath, describeSanitized, epochMsExpr,
   scoreGoldenSpecCoverage, scoreSchemaMappingFromExtraction, scoreSentinelTableCoverage,
-  scoreValueCoverage, scoreXsiamOptimizationStage, scoreXsiamPayloadStage, scoreOcsfMappingCarry,
+  scoreAuthoritative, scoreValueCoverage, scoreXsiamOptimizationStage, scoreXsiamPayloadStage, scoreOcsfMappingCarry,
   validateOutputAgainstSpec, withSchematizerCanonicalAliases, withWindowsOcsfDispatch,
 } from './pack-builder';
 import {
@@ -70,6 +74,13 @@ import { cleanPipeline } from './perf-native';
 import { libraryCleanOptions, recordSeenFields } from './vendor-field-library';
 import { CSV_GROUPS, SPLUNK_CSV_FORMAT, auditSplunkCsvDelivery, kvFieldNames, planSplunkCsv, splunkCsvFunctions } from './splunk-csv';
 import { buildDestinationMetadataFunctions } from './destination-metadata';
+import { SPLUNK_TA_FORMAT, cleanSplunkIndex, taPackEntries, taAppIdOf, readTa, splunkTaScoreFields, taSourceExpression, taSourcetypeDefinition, taContract, type SplunkTaDraft } from './splunk-ta';
+import { translateIndexTime, taBreakerRuleset } from './splunk-ta-index-time';
+import { searchTimeFor, searchTimeReadmeSection, searchTimeCounts } from './splunk-ta-search-time';
+import { taModeOf } from './splunk-ta-modal';
+import { stringify as yamlStringify } from 'yaml';
+import { NGSIEM_PARSER_FORMAT, ngsiemScoreFields, ngsiemParserPackEntries, type NgsiemParser } from './ngsiem-parser';
+import { isKnownSourcetype } from './source-recognition';
 import { elasticIntegrationStamp } from './elastic-integration';
 import { secopsLogTypeStamp } from './secops-log-types';
 
@@ -82,6 +93,7 @@ export interface ExpStageResult {
   band: 'good' | 'warn' | 'fail' | 'na';
   source: 'search' | 'golden' | 'copilot' | 'ai' | 'static' | 'none';  // where this stage's functions came from
   reasons: string[];             // why the score is what it is
+  decidesOverall?: boolean;      // this stage's score is the pipeline's score (NG SIEM, Splunk CSV, Splunk TA)
   message?: string;
   // Debug detail shown on the card so a low score is easy to diagnose:
   debug?: {
@@ -132,11 +144,14 @@ export interface StagedBuildOps {
   aiParse: typeof aiParse;
   aiMapping: typeof aiMapping;
   schematizerMapping: typeof schematizerMapping;
+  /** The extraction inspector recorded on the trace (a test can make it throw). */
+  inspectExtraction: typeof inspectExtraction;
 }
 
 const REAL_STAGED_BUILD_OPS: StagedBuildOps = {
   deploy, patchPipeline, previewPipeline, fetchReferenceLookups, healLookup,
   getGoldenPart, saveGoldenPart, publishGoldenPart, observeGolden, aiParse, aiMapping, schematizerMapping,
+  inspectExtraction,
 };
 
 /**
@@ -150,6 +165,119 @@ const REAL_STAGED_BUILD_OPS: StagedBuildOps = {
 export function goldenSourcetypeKeys(sourcetype: string): string[] {
   const canonical = canonicalizeSourcetype(sourcetype);
   return canonical && canonical !== sourcetype ? [canonical, sourcetype] : [sourcetype];
+}
+
+let neighbourIndexMemo: Promise<NeighbourIndexEntry[]> | null = null;
+let neighbourBackendNoticeLogged = false;
+
+/**
+ * The lazy `import()` of config/golden-neighbour-index.json is INJECTED, like
+ * api.ts's bundled-data loader: this file is in the Backend Function graph
+ * (backend/run-batch-step.ts), and a literal `import('../config/…json')` here
+ * makes the bundler ship the whole index in a bundle that keeps 1 MB under the
+ * 5 MB cap — even though backend mode never reads it. The browser entry
+ * (App.tsx) registers the real loader; with none registered the lookup yields
+ * nothing, which is exactly the backend contract.
+ */
+let neighbourIndexLoader: (() => Promise<unknown>) | null = null;
+export function setNeighbourIndexLoader(loader: (() => Promise<unknown>) | null): void {
+  neighbourIndexLoader = loader;
+  neighbourIndexMemo = null;
+}
+
+/** Test hook: forget the memoized index and the once-per-run notice. */
+export function resetNeighbourParseExamples(): void {
+  neighbourIndexMemo = null;
+  neighbourBackendNoticeLogged = false;
+}
+
+/**
+ * Reference parsers from the nearest goldens, as a prompt block for aiParse.
+ * Empty when the setting is off, in backend mode, or on any error.
+ */
+export async function neighbourParseExamples(
+  sourcetype: string,
+  sampleEvents: string,
+  ops: {
+    getGoldenPart?: typeof getGoldenPart;
+    settings?: { neighbourExamples?: boolean };
+    runMode?: string;
+    index?: NeighbourIndexEntry[];
+    log?: (msg: string) => void;
+  } = {},
+): Promise<{ prompt: string; sources: string[]; percents?: number[] }> {
+  const empty = { prompt: '', sources: [] as string[] };
+  try {
+    const settings = ops.settings ?? loadQualitySettings();
+    if (!settings.neighbourExamples) return empty;
+    const backend = ops.runMode !== undefined ? ops.runMode === 'backend' : getRunMode() === 'backend';
+    if (backend) {
+      if (!neighbourBackendNoticeLogged) {
+        neighbourBackendNoticeLogged = true;
+        (ops.log ?? ((m: string) => console.log(m)))('reference parsers are not available in background runs');
+      }
+      return empty;
+    }
+    let index = ops.index;
+    if (!index) {
+      if (!neighbourIndexLoader) return empty;
+      neighbourIndexMemo ??= neighbourIndexLoader().then(m => ((m as { default?: unknown }).default ?? m) as NeighbourIndexEntry[]);
+      index = await neighbourIndexMemo;
+    }
+    const get = ops.getGoldenPart ?? getGoldenPart;
+    const neighbours = findNeighbours(sampleFingerprint(sampleEvents), goldenWireFormatForSample(sampleEvents), index, { exclude: [sourcetype] });
+    const examples: { sourcetype: string; similarity: number; functions: unknown[] }[] = [];
+    for (const n of neighbours) {
+      const rec = await get('extraction', n.sourcetype, '', n.wire as Parameters<typeof getGoldenPart>[3]);
+      if (!rec?.functions?.length) continue;
+      if (goldenFunctionsHash(rec.functions) !== n.functionsHash) continue;
+      examples.push({ sourcetype: n.sourcetype, similarity: n.similarity, functions: rec.functions });
+    }
+    const prompt = neighbourExamplesPrompt(examples);
+    if (!prompt) return empty;
+    const used = examples.filter(e => prompt.includes(`# ${e.sourcetype} —`));
+    return { prompt, sources: used.map(e => e.sourcetype), percents: used.map(e => Math.round(e.similarity * 100)) };
+  } catch {
+    neighbourIndexMemo = null;
+    return empty;
+  }
+}
+
+/** The injectable inputs of neighbourParseExamples (tests pass settings, run mode, index). */
+export type NeighbourLookupOps = NonNullable<Parameters<typeof neighbourParseExamples>[2]>;
+
+/** Whether a reference-parser lookup is live: the setting is on and this is not a
+ *  Backend Function (which has no neighbour index). Off = no lookup, no log line. */
+export function neighbourExamplesEnabled(ops: Pick<NeighbourLookupOps, 'settings' | 'runMode'> = {}): boolean {
+  try {
+    const settings = ops.settings ?? loadQualitySettings();
+    return !!settings.neighbourExamples && (ops.runMode ?? getRunMode()) !== 'backend';
+  } catch { return false; }
+}
+
+/** The build-log line for a lookup that ran (setting on). */
+export function neighbourLogLine(nb: { sources: string[]; percents?: number[] }): string {
+  if (!nb.sources.length) return 'Step 1 — no similar verified parser found; AI parse without references.';
+  const list = nb.sources.map((s, i) => `${s} (${nb.percents?.[i] ?? 0}%)`).join(', ');
+  return `Step 1 — giving the AI ${nb.sources.length} reference parser(s) from similar sources: ${list}`;
+}
+
+/** What the AI parse was shown, for telemetry: count + public bundled sourcetype names. */
+export interface ParseExamplesUse { count: number; sources: string[]; percents: number[] }
+
+/**
+ * Score-event fields for the reference parsers (spec 295): `parse_examples` (how
+ * many the winning AI parse was shown, 0 = the setting was on and none qualified)
+ * and `parse_example_sources` (their bundled sourcetype names). Present only when
+ * the extraction came from an AI parse that ran with the setting on; absent
+ * otherwise. Only the count and the index's public names go in — never a sample
+ * key or value, never the prompt.
+ */
+export function parseExamplesTelemetry(extractionSource: string | undefined, use: ParseExamplesUse | undefined):
+  { parse_examples?: number; parse_example_sources?: string[] } {
+  if (extractionSource !== 'ai' || !use) return {};
+  const sources = (Array.isArray(use.sources) ? use.sources : []).filter((s): s is string => typeof s === 'string');
+  return { parse_examples: sources.length, parse_example_sources: sources };
 }
 
 async function getGoldenPartForSourcetype(
@@ -182,12 +310,18 @@ async function findGoldenPartForSourcetype(
  * passes each pipeline's lane filter, so the FIRST pipeline must honour it too —
  * with `true` it also processed every other lane's events.
  */
-export function stagedPackRouteYml(pipelineId: string, routeFilter?: string): string {
-  return `id: default\nroutes:\n  - id: default\n    name: default\n    filter: ${JSON.stringify(routeFilter || 'true')}\n    pipeline: ${pipelineId}\n    output: default\n    final: true`;
+export function stagedPackRouteYml(
+  pipelineId: string, routeFilter?: string,
+  usage?: { usageOptimized?: { pipelineId?: string; select?: string } } | null,
+): string {
+  // The optimized pipeline is routed only when it was built AND the user selected it.
+  const u = usage?.usageOptimized;
+  return `id: default\nroutes:\n  - id: default\n    name: default\n    filter: ${JSON.stringify(routeFilter || 'true')}\n    pipeline: ${u?.select == 'optimized' && u.pipelineId || pipelineId}\n    output: default\n    final: true`;
 }
 
 export const ORIGINAL_RAW_COPY = 'pg_original_raw_copy';
 /** Adds the raw-copy field to every remove:['*'] keep-list so it survives cleanup. */
+const errText = (e: unknown) => e instanceof Error ? e.message : String(e);
 export function keepOriginalRawCopy(fns: any[]): any[] {
   return fns.map(f => Array.isArray(f?.conf?.keep) && !f.conf.keep.includes(ORIGINAL_RAW_COPY)
     ? { ...f, conf: { ...f.conf, keep: [...f.conf.keep, ORIGINAL_RAW_COPY] } }
@@ -218,6 +352,7 @@ export function resolveStagedBuildOps(overrides?: Partial<StagedBuildOps>): Stag
 
 export function extractParsedFieldNames(parseFns: AiParseFunctions | null): string[] {
   const names: string[] = [];
+  const removed = new Set<string>();
   if (!parseFns?.functions) return names;
   for (const fn of parseFns.functions) {
     if (fn.id === 'regex_extract' && fn.conf.regex) {
@@ -226,8 +361,31 @@ export function extractParsedFieldNames(parseFns: AiParseFunctions | null): stri
     if (fn.id === 'code' && fn.conf.code) {
       for (const m of String(fn.conf.code).matchAll(/__e\['(\w+)'\]\s*=/g)) names.push(m[1]);
     }
+    // Eval adds are extraction too (`remote_ip = access['remote-ip']`). Named as
+    // the sanitizer will deploy them (cleanAccessorPath), so the mapping prompt
+    // asks for `remote_ip`, not a `remote-ip` that never reaches the event.
+    if (fn.id === 'eval' && Array.isArray(fn.conf?.add)) {
+      for (const a of fn.conf.add) {
+        const n = cleanAccessorPath(String(a?.name ?? '').replace(/^@/, ''));
+        if (n) names.push(n);
+      }
+      if (Array.isArray(fn.conf.remove)) for (const r of fn.conf.remove) removed.add(String(r));
+    }
   }
-  return [...new Set(names)];
+  return [...new Set(names)].filter(n => !removed.has(n));
+}
+
+/** The aiParse guidance for a sample (spec 293): operator text first, then
+ *  complexityGuidance when the sample is compound/complex — scored on the same
+ *  first 8 events the extraction stage scores, so the prepared parse and the
+ *  stage's own AI call send the same text. Deterministic, no I/O. */
+export function sampleParseGuidance(sampleEvents: string, operator?: string): string | undefined {
+  let complexity: ExtractionComplexity | null = null;
+  try {
+    const events = (sampleEvents || '').trim().split('\n').filter(Boolean).slice(0, 8);
+    if (events.length) complexity = scoreExtractionComplexity(events);
+  } catch { complexity = null; }
+  return mergeParseGuidance(operator, complexity);
 }
 
 export async function resolveParseFunctions(opts: {
@@ -242,12 +400,30 @@ export async function resolveParseFunctions(opts: {
      passes 'paste' (src/batch-row-sample.ts). */
   sourceMode?: string;
   sanitised?: boolean;
+  /* Extra instructions for the AI parse, used VERBATIM when given (the extraction
+     stage passes its merged/guided text). When omitted, the resolver derives it
+     itself: `parseGuidance` (operator text) first, then complexityGuidance for a
+     compound/complex sample (spec 293). That is what lets the PREPARED parse —
+     the wizard's, the batch row's and the demo's, all resolved before
+     buildStagedPipeline — carry the guidance on its first and only AI call. */
+  guidance?: string;
+  /* Operator-written parse guidance; complexity guidance is appended after it. */
+  parseGuidance?: string;
   /* Ask the AI even for a built-in sourcetype and skip the auto-promote replay:
      the per-event gap pass sends only the events the chosen parser missed. */
   forceAi?: boolean;
+  /* Skip ONLY the auto-promote replay, keeping the built-in check (a known
+     sourcetype still returns its built-in parser names and no AI call). The
+     extraction stage's ONE guided parse (spec 293) sets it: that call exists to
+     let a reliable answer replace a fragile golden, and the replay would hand
+     back the very same stored extraction golden (`__extraction__` is
+     destination-independent) that already entered the contest as goldenCand. */
+  skipReplay?: boolean;
   /* Injectable Cribl/AI operations — see StagedBuildOps. Omitted in production. */
   ops?: Partial<StagedBuildOps>;
-}): Promise<{ aiParseFns: AiParseFunctions | null; parsedFieldNames: string[] }> {
+  /* Test inputs for the reference-parser lookup (settings, run mode, index). Omitted in production. */
+  neighbourOps?: NeighbourLookupOps;
+}): Promise<{ aiParseFns: AiParseFunctions | null; parsedFieldNames: string[]; parseExamples?: ParseExamplesUse }> {
   const { sourcetype, sampleEvents, log, model } = opts;
   const { aiParse, getGoldenPart } = resolveStagedBuildOps(opts.ops);
   const isKnown = !opts.forceAi && KNOWN_PARSER_SOURCETYPES.includes(sourcetype);
@@ -255,7 +431,7 @@ export async function resolveParseFunctions(opts: {
   // Auto-promote replay: a custom source that once passed is now built-in
   // quality — replay its verified parser, but only when THIS sample's structure
   // matches the fingerprint the recipe was proven against.
-  if (!isKnown && !opts.forceAi && sampleEvents) {
+  if (!isKnown && !opts.forceAi && !opts.skipReplay && sampleEvents) {
     try {
       const rec = await getGoldenPartForSourcetype(getGoldenPart, 'extraction', sourcetype, '', goldenWireFormatForSample(sampleEvents));
       if (rec?.functions?.length && fingerprintsMatch(rec.recipe?.fingerprint, sampleFingerprint(sampleEvents))) {
@@ -282,15 +458,31 @@ export async function resolveParseFunctions(opts: {
       log?.(`Step 1 — AI parse skipped for ${sourcetype}: the sample is not sanitised and Samples → Sharing → "Require sanitised samples before any AI call" is on; extraction will use the non-AI paths.`);
       return { aiParseFns: null, parsedFieldNames: [] };
     }
+    const guidance = opts.guidance !== undefined ? opts.guidance : sampleParseGuidance(sampleEvents, opts.parseGuidance);
+    // Reference parsers (spec 295): only here — the AI call is decided, the privacy
+    // guard passed and the replay did not replay. Never on the forceAi gap pass,
+    // whose context is the built-in sourcetype's own parser. Only the committed,
+    // public functions reach the prompt (hash pin inside neighbourParseExamples).
+    let examples = '';
+    let parseExamples: ParseExamplesUse | undefined;
+    if (!opts.forceAi && neighbourExamplesEnabled(opts.neighbourOps)) {
+      const nb = await neighbourParseExamples(sourcetype, sampleEvents, { getGoldenPart, ...opts.neighbourOps });
+      examples = nb.prompt;
+      parseExamples = { count: nb.sources.length, sources: nb.sources, percents: nb.percents ?? [] };
+      log?.(neighbourLogLine(nb));
+    }
     try {
       let reason = '';
+      // Setting off / nothing qualified: the call is exactly what it was before
+      // (no sixth argument); otherwise the examples prompt is the sixth.
+      const extra: [] | [string] = examples ? [examples] : [];
       const parseFns = await aiParse(sourcetype, sampleSnippet, (step, detail) => {
         if (step === 'error' && detail) reason = detail;
-      }, model);
+      }, model, guidance, ...extra);
       if (parseFns?.functions?.length) {
         const names = extractParsedFieldNames(parseFns);
         log?.(`Step 1 — ${parseFns.functions.length} parse function(s) generated${model ? ` (model: ${model})` : ''} — extracts: ${names.slice(0, 8).join(', ')}…`);
-        return { aiParseFns: parseFns, parsedFieldNames: names };
+        return parseExamples ? { aiParseFns: parseFns, parsedFieldNames: names, parseExamples } : { aiParseFns: parseFns, parsedFieldNames: names };
       }
       // Empty (non-throw) result — the AI returned no functions. Make this
       // VISIBLE: a silent null here means the prepared-parser reuse can't engage
@@ -385,9 +577,10 @@ export const scoreStage = (
     prevOutputRaw: any[],   // output BEFORE this stage's functions (for optimization delta)
     keptContract?: string[],   // (optimization only) the field names the stage is CONTRACTED to keep; loss is only counted among these
   ): { score: number | null; band: ExpStageResult['band']; reasons: string[] } => {
-    const isSchema = !['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_CSV_FORMAT, ''].includes(destFormat);
+    const isSchema = !['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_TA_FORMAT, SPLUNK_CSV_FORMAT, ''].includes(destFormat);
     const isXsiam = destFormat === 'xsiam';
-    const isPassthrough = destFormat === 'passthrough';
+    // splunk_ta is a raw copy (+ sourcetype/index): nothing to extract, map or optimize.
+    const isPassthrough = destFormat === 'passthrough' || destFormat === SPLUNK_TA_FORMAT;
     const isNextGen = isNextGenRawFidelityFormat(destFormat);
     const isSplunkCsv = destFormat === SPLUNK_CSV_FORMAT;
     // Hydrate _raw JSON → top-level so shape (fields-in-_raw) doesn't zero the
@@ -641,13 +834,16 @@ export const scoreStage = (
   // in for preview/scoring — no deploy-per-step. Does NOT commit+deploy; the
   // caller does that once at the end (so the demo can batch it with routes).
   // Returns the winning function list + per-stage results.
-export interface StagedStageResult { stage: ExpStageId; source: ExpStageResult['source']; score: number | null; band: ExpStageResult['band']; reasons: string[]; out: any[]; decidesOverall?: boolean; detail?: { from: string; to: string; expr: string }[]; appliedOptimizations?: { label: string; description: string; reduction?: number }[]; stats?: ExpStageStats; }
+export interface StagedStageResult { stage: ExpStageId; source: ExpStageResult['source']; score: number | null; band: ExpStageResult['band']; reasons: string[]; out: any[]; decidesOverall?: boolean; detail?: { from: string; to: string; expr: string }[]; appliedOptimizations?: { label: string; description: string; reduction?: number }[]; stats?: ExpStageStats; complexity?: TraceComplexity; reliability?: TraceReliability; }
   // Reusable extraction result — computed once per sourcetype, shared across a
   // pack's pipelines (Phase 2 of the sample/extraction de-duplication).
   // `extractionClass` keys the reuse: 'mapped' (schema dest, canonical field
   // names) vs 'raw' (json/raw, Search-native names) pick DIFFERENT parsers
   // (Rule 10), so a result is only reusable within the same class.
-export interface PreparedExtraction { fns: any[]; out: any[]; score: number | null; band: ExpStageResult['band']; reasons: string[]; source: ExpStageResult['source']; extractionClass: 'mapped' | 'raw'; }
+// `sanitizer` = the winning candidate's sanitizeCriblFunctions report, carried so a
+// sibling format that REUSES this extraction inspects it with the same report
+// (its tab says "dropped by the safety sanitizer", not "no extractor read it").
+export interface PreparedExtraction { fns: any[]; out: any[]; score: number | null; band: ExpStageResult['band']; reasons: string[]; source: ExpStageResult['source']; extractionClass: 'mapped' | 'raw'; sanitizer?: { dropped: string[]; renamed: string[] }; parseExamples?: ParseExamplesUse; }
 
 /**
  * The ONE definition of a destination's extraction class (Hard Rule 27). An
@@ -658,7 +854,147 @@ export interface PreparedExtraction { fns: any[]; out: any[]; score: number | nu
  * concretizing only ever turns a schema family into another schema key.
  */
 export function extractionClassOf(destFormat: string): 'mapped' | 'raw' {
-  return ['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_CSV_FORMAT, ''].includes(destFormat) ? 'raw' : 'mapped';
+  return isRawClassFormat(destFormat) ? 'raw' : 'mapped';
+}
+
+/**
+ * The ONE exclusion list behind `isSchema` and `extractionClassOf`: formats that
+ * map to no schema. `splunk_ta` ("Splunk parses") is a raw copy like `splunk_raw`
+ * — the TA extracts at search time, so the pack builds no extraction or mapping.
+ */
+function isRawClassFormat(destFormat: string): boolean {
+  return ['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_TA_FORMAT, SPLUNK_CSV_FORMAT, ''].includes(destFormat);
+}
+
+/**
+ * Stage reasons for the winner's reliability audit (spec 293): always one
+ * `Extraction method: <grade> — <why>` line, plus the fragile-winner line when
+ * nothing reliable worked. Reasons only — no score or band changes.
+ */
+export function extractionMethodReasons(audit: ReliabilityAudit | undefined | null): string[] {
+  if (!audit) return [];
+  const worst = audit.findings.find(f => f.reliability === audit.grade) ?? audit.findings[0];
+  const why = worst?.why ?? 'No structured segment to grade.';
+  const out = [`Extraction method: ${audit.grade} — ${why}`];
+  if (audit.grade === 'fragile') out.push(`No reliable extraction worked; deployed a fragile one (${why})`);
+  return out;
+}
+
+/** One extraction candidate entering the selection loop. */
+export interface ExtractionSelectionCandidate { label: string; fns: any[] }
+/** A scored candidate; `reliability` is attached by selectExtraction. */
+export interface ExtractionSelectionScored { fns: any[]; score: number; reliability?: ReliabilityAudit }
+
+/**
+ * The extraction candidate selection loop (spec 293), with every dependency
+ * injected so a driver test can run it with stubs:
+ * - `tryExt` deploys + scores one candidate (the candidate producer);
+ * - `audit` grades a candidate's functions (auditExtractionReliability);
+ * - `aiParse` produces an AI candidate (`guidance` set only for the ONE guided call).
+ * Every comparison goes through preferCandidate. The early break at SATISFIED
+ * fires only for a `reliable` winner. Past a `positional`/`unknown` lead at
+ * SATISFIED the loop keeps going, but deploys only a candidate MORE reliable
+ * than the lead, so a same-grade one cannot overturn the Rule 10 order on score
+ * (regex text and CEF parsers grade `unknown`). A best still `fragile` after the list gets
+ * exactly one guided aiParse call (`guidance`, the complexityGuidance text) when
+ * AI is allowed, even at or above SATISFIED; it never repeats, is skipped when
+ * the first AI parse already ran in this selection, and does not depend on the
+ * second-model retry. `lastTried` is the candidate deployed last, so the
+ * caller can redeploy the winner when they differ.
+ */
+export async function selectExtraction<C extends ExtractionSelectionCandidate, S extends ExtractionSelectionScored>(o: {
+  extCandidates: C[];
+  tryExt: (c: C) => Promise<S>;
+  audit: (fns: any[]) => ReliabilityAudit;
+  aiParse: (req: { model?: string; guidance?: string }) => Promise<C | null>;
+  onScored?: (c: C, scored: S) => Promise<void> | void;
+  noAi: boolean;
+  isNativePass: boolean;
+  aiParseTried: boolean;
+  satisfied: number;
+  extractionThreshold: number;
+  normalModel?: string;
+  secondModel?: string | null;
+  guidance: string;
+  log?: (msg: string) => void;
+}): Promise<{ best1: S | null; lastTried: S | null; aiParseTried: boolean; guidedTried: boolean }> {
+  const { extCandidates, noAi, isNativePass, secondModel } = o;
+  const SATISFIED = o.satisfied;
+  const thr = { extraction: o.extractionThreshold };
+  let aiParseTried = o.aiParseTried;
+  let guidedTried = false;
+  // Cast initializers: best1/lastTried are written inside `consider`, which
+  // control-flow narrowing cannot see.
+  let best1 = null as S | null;
+  let lastTried = null as S | null;
+  const consider = async (c: C): Promise<S> => {
+    const raw = await o.tryExt(c);
+    const scored = { ...raw, reliability: o.audit(raw.fns) } as S;
+    lastTried = scored;
+    if (!best1 || preferCandidate(scored, best1)) best1 = scored;
+    return scored;
+  };
+  const bestIsFragile = () => (best1 as S | null)?.reliability?.grade === 'fragile';
+  // The guidance rides on the first AI parse when the best is fragile, or when
+  // there is no candidate at all (the AI is then the only producer) — that call
+  // IS the one guided call.
+  const guided = (): string | undefined => {
+    if (best1 && !bestIsFragile()) return undefined;
+    guidedTried = true;
+    return o.guidance;
+  };
+  // A lead at SATISFIED that works and is not fragile is the candidate the old
+  // early break kept: the list ORDER (Rule 10: canonical-first for a mapped
+  // schema, Search-first for raw) chose it. Reliability is then the only reason
+  // to look past it, so a later candidate is deployed only when its grade alone
+  // would beat the lead (preferCandidate at an equal score). A same-grade one
+  // could only win on score, which is exactly the swap the ordering exists to
+  // prevent (vendor-native srcip/dstport reaching an OCSF/CIM mapper), and it
+  // would cost a deploy + preview for nothing. The grade is audited up front;
+  // the audit is local and deterministic, no Cribl call.
+  const leadHolds = (lead: S | null): lead is S => !!lead && lead.score >= SATISFIED
+    && lead.score >= RELIABILITY_ELIGIBLE_FLOOR && lead.reliability?.grade !== 'fragile';
+  for (const c of extCandidates) {
+    const lead = best1 as S | null;
+    if (leadHolds(lead) && !preferCandidate({ score: lead.score, reliability: o.audit(c.fns) }, lead)) {
+      o.log?.(`[extraction] skipping ${c.label} — ${lead.reliability?.grade ?? 'unknown'} lead at ${lead.score} holds; it is no more reliable.`);
+      continue;
+    }
+    const scored = await consider(c);
+    await o.onScored?.(c, scored);
+    const now = best1 as S | null;
+    if (now && now.score >= SATISFIED && now.reliability?.grade === 'reliable') break;
+  }
+  let aiCalledHere = false;
+  if (!noAi && !isNativePass && (best1?.score ?? 0) < SATISFIED && !aiParseTried) {
+    aiParseTried = true;
+    aiCalledHere = true;
+    const aiC = await o.aiParse({ model: o.normalModel, guidance: guided() });
+    if (aiC) await consider(aiC);
+  }
+  // The guided call: the best is still fragile after every candidate. One AI
+  // parse per extraction: when the first AI parse above already ran (guided or
+  // not), it was this extraction's AI answer and is not asked again.
+  if (!noAi && !isNativePass && !guidedTried && !aiCalledHere && bestIsFragile()) {
+    o.log?.(`[extraction] best candidate is fragile — one guided AI parse with the complexity guidance…`);
+    aiParseTried = true;
+    const aiG = await o.aiParse({ model: o.normalModel, guidance: guided() });
+    if (aiG) await consider(aiG);
+  }
+  // Second-model retry: only worth a second ~30s reasoning call when the first
+  // result is within STRIKING DISTANCE of the golden threshold. A second model
+  // reliably closes a small gap (observed: mapping 83→100) but NOT a large one
+  // (observed: 20→50, 43→57 — both still failed, the extra call was pure cost).
+  // Skip the retry when the gap is too large to plausibly clear; the best-effort
+  // result is stored either way. RETRY_REACH is the max gap we'll pay to close.
+  const RETRY_REACH = 25;
+  const extScore = (best1 as S | null)?.score ?? 0;
+  if (!noAi && !isNativePass && secondModel && extScore < thr.extraction && extScore >= thr.extraction - RETRY_REACH) {
+    o.log?.(`[extraction] ${extScore} is within ${RETRY_REACH} of golden ${thr.extraction} — retrying with second model ${secondModel}…`);
+    const aiC2 = await o.aiParse({ model: secondModel });
+    if (aiC2) await consider(aiC2);
+  }
+  return { best1, lastTried, aiParseTried, guidedTried };
 }
 
 // Eligibility pre-check for a `noAi: true` build (build 713): true only when the
@@ -678,7 +1014,7 @@ export function isBackgroundEligible(sourcetype: string, destFormatRaw: string, 
   if (destFormat === 'cim') destFormat = concretizeCimFormat('cim', sourcetype, sampleEvents, cimModel);
   else if (destFormat === 'asim') destFormat = concretizeAsimFormat('asim', sourcetype, sampleEvents);
   else if (destFormat === 'ocsf' || destFormat === 'nextgen') destFormat = concretizeOcsfFormat(destFormat, sourcetype, sampleEvents);
-  if (destFormat === 'xsiam' || destFormat === 'passthrough') return true;
+  if (destFormat === 'xsiam' || destFormat === 'passthrough' || destFormat === SPLUNK_TA_FORMAT) return true;
   return hasGoldenFormatPath(sourcetype, destFormat, sampleEvents) && goldenPathMatchesSample(sourcetype, destFormat, sampleEvents);
 }
 
@@ -689,6 +1025,8 @@ export interface StagedBuildResult {
   referenceLookups: any[];
   trace: BuildTrace;
   extractionForReuse?: PreparedExtraction | null;
+  /** The pack sample this pipeline previews and is scored on (`stagedSampleName`). */
+  sampleName?: string;
 }
 
 /**
@@ -810,6 +1148,14 @@ export interface StagedBuildOptions {
   // fallback that scores 0 on non-JSON, then re-ran AI 1-2× per format: slow AND
   // frequently 0. Null/empty for known sources (they use static/golden parsers).
   preparedParseFns?: any[];
+  // The reference parsers (spec 295) the prepared AI parse above was asked with —
+  // `resolveParseFunctions(...).parseExamples`, passed beside `preparedParseFns`.
+  // Absent when the setting was off. Travels with the prepared candidate, so the
+  // score event describes the parse that actually WON the extraction stage.
+  preparedParseExamples?: ParseExamplesUse;
+  // Test inputs for the reference-parser lookup of the in-build AI parse
+  // (settings, run mode, index). Production callers omit it.
+  neighbourOps?: NeighbourLookupOps;
   // Fully-resolved extraction stage (functions + parsed events + score),
   // computed ONCE per sourcetype by the orchestrator and reused across this
   // pack's sibling pipelines. Extraction is destination-independent WITHIN an
@@ -830,12 +1176,33 @@ export interface StagedBuildOptions {
   // Selects the destination-metadata contract (src/destination-metadata.ts); omit
   // it and `destFormat` decides (a `cim#*` pipeline is Splunk either way).
   destinationKey?: string;
+  // splunk_ta ("Splunk parses", destinationKey or destFormat `splunk_ta`): the
+  // chosen TA sourcetype (stamped as `sourcetype`), the index from the dest
+  // config (pre-filled by eventtypeIndex, editable; unset = no `index`), and the
+  // TA's index-time keys for the README. Read only when the destination is splunk_ta.
+  splunkTa?: SplunkTaDraft | null;
+  // nextgen_parser (CrowdStrike NG SIEM "Custom Parser"): the customer's parser.
+  // Read only when the destination is nextgen_parser; only its counts reach the score event.
+  ngsiemParser?: NgsiemParser | null;
+  // "Optimize, but stay parser-safe" (spec 299): returns the `{ usageOptimized }` deploy-payload
+  // fragment (usage-pack `usageDeployFields`) or `{}`, for this pipeline's first deploy (mode 'new'
+  // or 'add-pipeline') and every later PATCH. Injected, not
+  // imported, so the background bundle does not pull in the TA/parser planners. Omitted = no
+  // optimized pipeline (today's payload).
+  usageFields?: (pipelineId: string, pipelineConf: any) => { usageOptimized?: { pipelineId: string; select?: string } & Record<string, any> };
+  // Spec 299: the pack README with the "Optimized for how this data is used" section appended
+  // (usage-readme `withUsageReadme`). Injected for the same reason; omitted = the README as built.
+  // Called only on pack creation (an add-pipeline deploy cannot write files), so the caller returns
+  // the sections of EVERY card of the pack (`allFormats`), not only this pipeline's.
+  usageReadme?: (pipelineId: string, readme: string) => string;
   // Sample provenance from prepareSource, logged with the score so a low stage
   // score can be read against the sample tier it was built on.
   sampleTier?: string;
   sampleReason?: string;
   sampleSourceMode?: string;
   sampleSanitised?: boolean;
+  // Operator-written parse guidance; complexity guidance is appended after it.
+  parseGuidance?: string;
   prepareMs?: number;
   // Disables every AI-fallback branch (the Cribl schematizer agent call, AI
   // parse, AI mapping, and their second-model retries) — see module header.
@@ -896,6 +1263,52 @@ export interface StagedBuildOptions {
  * so a driver can pass the phase it is resuming INTO on every tick, including
  * the last one, instead of special-casing the end of the run.
  */
+/**
+ * The destination-owned build inputs the wizard holds (Splunk TA, NG SIEM
+ * Custom Parser), read off the wizard state for a Build-pack-flow build. The
+ * builder itself gates each one on the destination it is building, so passing
+ * both for every format is safe. The App's flow build spreads THIS — a field
+ * added to the state but not passed here never reaches `buildStagedPipeline`.
+ */
+/**
+ * The pack sample a staged pipeline uploads, previews and is scored on.
+ *
+ * Every pipeline of a sourcetype shares ONE `<sourcetype>_sample.log` of real
+ * vendor lines. A pipeline that carries destination_test events (an NG SIEM
+ * Custom Parser's test cases) gets its OWN sample instead — the vendor lines
+ * plus its tests — always uploaded by that pipeline, whichever format builds
+ * first. Otherwise siblings (ocsf, cim, …) would preview and score over the
+ * parser's tests (and repair-core would refuse their goldens), or the parser's
+ * tests would never reach the preview its stage scores compare against.
+ */
+export function stagedSampleName(sourcetype: string, destinationTestCount: number): string {
+  return destinationTestCount > 0 ? `${sourcetype}__ngsiem_parser_tests.log` : getSampleName(sourcetype);
+}
+
+export function flowDestinationBuildOpts(state: {
+  splunkTa?: SplunkTaDraft | null;
+  ngsiemParser?: NgsiemParser | null;
+}): Pick<StagedBuildOptions, 'splunkTa' | 'ngsiemParser'> {
+  return { splunkTa: state.splunkTa ?? null, ngsiemParser: state.ngsiemParser ?? null };
+}
+
+/**
+ * The NG SIEM Custom Parser the pack-CREATING deploy stores as a pack file.
+ * Pack files are written only when the pack is created (`mode:'new'`); an
+ * add-pipeline deploy cannot add them. So a pack whose first format is not
+ * `nextgen_parser` (e.g. ['ocsf','nextgen_parser']) must still store the
+ * parser from its first pipeline — the same way the Splunk TA rides on
+ * `opts.allFormats`. `ownParser` is the parser this pipeline itself uses
+ * (non-null only for a `nextgen_parser` pipeline).
+ */
+export function packNgsiemParser(
+  ownParser: NgsiemParser | null | undefined,
+  opts: Pick<StagedBuildOptions, 'ngsiemParser' | 'allFormats'>,
+): NgsiemParser | null {
+  if (ownParser) return ownParser;
+  return (opts.allFormats || []).includes(NGSIEM_PARSER_FORMAT) ? (opts.ngsiemParser ?? null) : null;
+}
+
 export async function buildStagedPipeline(
   opts: StagedBuildOptions & StagedContinuation,
 ): Promise<StagedBuildProgress | null>;
@@ -919,6 +1332,7 @@ export async function buildStagedPipeline(
     const {
       deploy, patchPipeline, previewPipeline, fetchReferenceLookups, healLookup,
       getGoldenPart, saveGoldenPart, publishGoldenPart, observeGolden, aiMapping, schematizerMapping,
+      inspectExtraction: runInspector,
     } = resolveStagedBuildOps(opts.ops);
     // Customer events that may not leave the building turn every AI branch off
     // (module header) — logged once `log` exists, below.
@@ -968,18 +1382,54 @@ export async function buildStagedPipeline(
     const ocsfDeployed = (extFns: any[], mapFns: any[]) => (/^ocsf(#|$)/.test(destFormat) && mapFns.length
       ? pruneOcsfDeadFields({ extractionFns: extFns, mappingFns: mapFns, destFormat })
       : { extractionFns: extFns, mappingFns: mapFns, removed: [] as string[] });
-    const outputSourcetype = opts.outputSourcetype;
+    const isSplunkTaDest = (opts.destinationKey || destFormat) === SPLUNK_TA_FORMAT || destFormat === SPLUNK_TA_FORMAT;
+    const splunkTa = isSplunkTaDest ? (opts.splunkTa ?? null) : null;
+    const outputSourcetype = (splunkTa?.sourcetype || '').trim() || opts.outputSourcetype;
+    const ngsiemParser = (opts.destinationKey || destFormat) === NGSIEM_PARSER_FORMAT || destFormat === NGSIEM_PARSER_FORMAT
+      ? (opts.ngsiemParser ?? null) : null;
     // Destination metadata contract (Splunk: host/source/sourcetype), stamped at
     // the HEAD of the optimization slot — after mapping, before compaction strips
     // the fields its host chain reads. A per-destination requirement, not learned
     // shaping, so it never enters a golden optimization sub-part. [] = no contract.
-    const destinationMetadataFns = buildDestinationMetadataFunctions(opts.destinationKey || destFormat, {
+    // Spec 300: the TA's index-time half (TRANSFORMS, SEDCMD, timestamp, INDEXED_EXTRACTIONS), right
+    // after the metadata stamp, so a TA sourcetype/host/index rewrite wins over the stamped value.
+    const taIndexTimeFor = (ta: SplunkTaDraft | null | undefined) => {
+      if (!ta?.files?.length || !ta.sourcetype) return null;
+      try {
+        const inv = readTa(ta.files);
+        const def = taSourcetypeDefinition(inv, ta.sourcetype);
+        const mode = taModeOf(ta.mode);
+        // Spec 301: the two "Cribl pre-parses" modes add the TA's search-time layer and JSON output.
+        const searchTime = mode === 'splunk' ? null : searchTimeFor(def, ta.files, ta.appId || taAppIdOf(ta.files), mode, ta.output === 'indexed' ? 'indexed' : 'json');
+        const appName = inv.app?.label || inv.app?.id || 'the Splunk TA';
+        return {
+          def, mode, searchTime,
+          translation: translateIndexTime(def, { epochMs: epochMsExpr, off: ta.indexTimeOff }),
+          searchTimeReadme: searchTime && mode !== 'splunk' ? searchTimeReadmeSection(def, searchTime, mode, appName) : null,
+        };
+      } catch { return null; }
+    };
+    const taIndexTime = taIndexTimeFor(splunkTa);
+    // Quality settings are read here, before the metadata stamp, so the TA's index-time functions
+    // go through sanitizeCriblFunctions with the same options as every other build function.
+    const qSettings = loadQualitySettings();
+    // Quality → "Drop null and blank fields when parsing JSON" (default off).
+    const sanitizeOpts = { dropEmptyJsonFields: !!qSettings.dropEmptyJsonFields };
+    const taTaFns = taIndexTime ? [...taIndexTime.translation.functions, ...(taIndexTime.searchTime?.functions ?? [])] : [];
+    const taIndexTimeFns = taTaFns.length ? sanitizeCriblFunctions(taTaFns, sanitizeOpts).functions : [];
+    const taIndexTimeLog = taIndexTime ? `[splunk_ta] index-time: ${taIndexTime.translation.items.filter(i => i.state === 'applied').length}/${taIndexTime.translation.items.length} TA settings done in the pack${taIndexTime.translation.breaker ? `, breaker ${taIndexTime.translation.breaker.name}` : ''}.` : null;
+    const destinationMetadataFns = [...buildDestinationMetadataFunctions(opts.destinationKey || destFormat, {
+      index: cleanSplunkIndex(splunkTa?.index),
       sourcetype: resolveOutputSourcetype(outputSourcetype, sourcetype, canonicalizeSourcetype(sourcetype)),
-      source: sourceNativeSplunkSource(outputSourcetype || sourcetype) || undefined,
+      // splunk_ta (spec 104): the source the user chose in the TA modal — per event (Windows channel,
+      // sourceFromEvent → sourceExpr), a literal, or else the source-native default as before.
+      source: (splunkTa?.source || '').trim() || sourceNativeSplunkSource(outputSourcetype || sourcetype) || undefined,
+      ...(splunkTa?.sourceFromEvent && taSourceExpression(outputSourcetype || sourcetype)
+        ? { sourceExpr: taSourceExpression(outputSourcetype || sourcetype) as string } : {}),
       force: true,
       elastic: elasticIntegrationStamp(canonicalizeSourcetype(sourcetype)),
       secops: secopsLogTypeStamp(canonicalizeSourcetype(sourcetype)),
-    });
+    }), ...taIndexTimeFns];
     const mode = opts.mode ?? 'new';
     const origin = opts.origin ?? 'create';
     const routeFilter = opts.routeFilter ?? `sourcetype=='${sourcetype}'`;
@@ -988,11 +1438,8 @@ export async function buildStagedPipeline(
     // BELOW the golden threshold, we make ONE more AI attempt with this model
     // and keep whichever result scores higher. Only used if it differs from the
     // primary model (no point re-running the same one).
-    const qSettings = loadQualitySettings();
-    // Quality → "Drop null and blank fields when parsing JSON" (default off).
-    const sanitizeOpts = { dropEmptyJsonFields: !!qSettings.dropEmptyJsonFields };
     const secondModel = (qSettings.repairModel && qSettings.repairModel !== qSettings.normalModel) ? qSettings.repairModel : null;
-    const isSchema = !['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_CSV_FORMAT, ''].includes(destFormat);
+    const isSchema = !['json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_TA_FORMAT, SPLUNK_CSV_FORMAT, ''].includes(destFormat);
     // XSIAM is source-native passthrough (Simon's PR #53): no parser / AI
     // extraction and no field mapping are added — the pipeline just validates
     // the payload + tags routing metadata. Guards below skip parser candidates,
@@ -1003,7 +1450,9 @@ export async function buildStagedPipeline(
     // that just wants a raw copy of the data. `isNativePass` groups the two formats
     // that add no extraction/mapping/optimization and store no golden sub-parts;
     // the XSIAM-only bits (payload scoring, routing tagging) stay keyed on isXsiam.
-    const isPassthrough = destFormat === 'passthrough';
+    // splunk_ta ("Splunk parses") is the same raw copy; its sourcetype/index
+    // come from the destination-metadata eval above (destinationKey splunk_ta).
+    const isPassthrough = destFormat === 'passthrough' || destFormat === SPLUNK_TA_FORMAT;
     // Splunk CSV adds no extraction/mapping stage either: its own parse lives in
     // the optimization slot, where the CSV is written and graded (splunk-csv.ts).
     const isSplunkCsv = destFormat === SPLUNK_CSV_FORMAT;
@@ -1014,10 +1463,30 @@ export async function buildStagedPipeline(
     const extractionClass = extractionClassOf(destFormat);
     // Reuse the orchestrator-computed extraction only when its class matches and
     // this isn't a native passthrough (which adds no parser at all).
-    const reuseExtraction = !!(opts.preparedExtraction && !isNativePass && opts.preparedExtraction.extractionClass === extractionClass);
     const providedRawEvents = sampleEvents.trim().split('\n').filter(Boolean);
-    const rawEvents = providedRawEvents.slice(0, 8);
-    const sampleName = getSampleName(sourcetype);
+    const vendorRawEvents = providedRawEvents.slice(0, 8);
+    // A custom NG-SIEM parser's test cases ride along as `destination_test`
+    // events (src/sample-provenance.ts): uploaded with the sample, MARKED there,
+    // so the stage scores, Score and Batch check run against them too. They are
+    // never real vendor lines — `sampleEvents` (golden evidence, fingerprint,
+    // provenance) never sees them, and no golden is saved over a score they
+    // helped earn.
+    const destinationTests = appendDestinationTestEvents(vendorRawEvents, (ngsiemParser?.tests || []).map(t => t?.raw))
+      .slice(vendorRawEvents.length) as DestinationTestEvent[];
+    const rawEvents = [...vendorRawEvents, ...destinationTests.map(e => e._raw)];
+    // Spec 298 Privacy: a custom parser's test strings never go into an AI
+    // prompt, a log or a reason. `rawEvents` carries them (scoring needs them),
+    // so every AI call below reads `vendorRawEvents` / `isVendorEvent` instead,
+    // and quoted examples read `reportedRawEvents` (test lines redacted).
+    const isVendorEvent = (i: number) => i < vendorRawEvents.length;
+    const reportedRawEvents = rawEvents.map((e, i) => (isVendorEvent(i) ? e : '[parser test case]'));
+    // A build with destination_test events neither reuses a sibling's extraction
+    // (its output was measured over the vendor lines only, so it would not line
+    // up with `rawEvents`) nor hands its own back (measured over the tests too).
+    const reuseExtraction = !!(opts.preparedExtraction && !isNativePass && !destinationTests.length
+      && opts.preparedExtraction.extractionClass === extractionClass);
+    // Its own sample (vendor lines + tests) — never the shared one (stagedSampleName).
+    const sampleName = stagedSampleName(sourcetype, destinationTests.length);
     const sampleFp = sampleFingerprint(sampleEvents);
     // The wire format the stage goldens are filed under (golden-variant.ts): a
     // FortiGate CEF build reads and writes `fortinet_fortigate@cef`, never the
@@ -1038,7 +1507,8 @@ export async function buildStagedPipeline(
     // quarantined (R3/R5). Never fails or slows the build meaningfully.
     const goldenVerdicts: { key: string; stage: string; recorded: number | null; observed: number }[] = [];
     const observeReuse = async (found: { rec: { functions?: unknown[]; functionsHash?: string; score?: number; evidence?: { score?: number } | null }; key: string } | null, stage: 'extraction' | 'mapping', score: number | null | undefined, band?: string) => {
-      if (!found || typeof score !== 'number') return;
+      // A score partly earned on destination_test lines is no verdict on a golden.
+      if (!found || typeof score !== 'number' || destinationTests.length) return;
       goldenVerdicts.push({ key: found.key, stage, recorded: found.rec.evidence?.score ?? found.rec.score ?? null, observed: score });
       const r = await observeGolden(found.key, stageEvidence(stage, score, band), goldenHashOf(found.rec)).catch(() => null);
       if (r?.action === 'observe') log(`[${stage}] golden verdict recorded (${score})${r.reasons.length ? ` — ${r.reasons.join('; ')}` : ''}.`);
@@ -1053,7 +1523,7 @@ export async function buildStagedPipeline(
       origin,
       mode,
       sampleName,
-      sampleEvents: rawEvents.join('\n'),
+      sampleEvents: vendorRawEvents.join('\n'),
       sampleProvidedEventCount: providedRawEvents.length,
       sampleTier: opts.sampleTier,
       sampleReason: opts.sampleReason,
@@ -1072,11 +1542,12 @@ export async function buildStagedPipeline(
       traceRecorder.log(message);
       externalLog(message);
     };
+    if (taIndexTimeLog) log(taIndexTimeLog);
     if (aiRefusal && !opts.noAi) {
       log('AI steps skipped: this sample is the user\'s own events, not sanitised, and Samples → Sharing → "Require sanitised samples before any AI call" is on. '
         + 'The build uses the golden, built-in and Search-datatype paths only.');
     }
-    if (rawEvents.length === 0) {
+    if (vendorRawEvents.length === 0) {
       log('No sample events — cannot build.');
       traceRecorder.fail('No sample events — cannot build.');
       publishTrace();
@@ -1084,7 +1555,7 @@ export async function buildStagedPipeline(
     }
     // A refusal-text / bare-value sample is NOT MEASURABLE — building on it mints
     // a scored pack for a log nobody ships (packtester audit 2026-10-02).
-    const usability = assessSampleUsable(rawEvents);
+    const usability = assessSampleUsable(vendorRawEvents);
     if (!usability.usable) {
       const msg = `Sample not usable (${usability.kind}) — cannot build: ${usability.reason}`;
       log(msg);
@@ -1098,7 +1569,7 @@ export async function buildStagedPipeline(
     // pipeline in this pack parses the same `<sourcetype>_sample.log`, so the
     // pack holds a single sample rather than a duplicate per destination.
     if (liftedSample.lifted > 0) log(`Sample had ${liftedSample.lifted} Cribl event wrapper(s); parsing the inner log and keeping host.`);
-    const sampleData = rawEvents.map((r, i) => {
+    const sampleData: { _raw: string; _time: number; host?: string; source?: string; __provenance?: string }[] = [...vendorRawEvents.map((r, i) => {
       const env = liftedSample.lifted > 0 ? liftedSample.events[i] : undefined;
       return {
         _raw: r,
@@ -1106,7 +1577,8 @@ export async function buildStagedPipeline(
         ...(env?.host ? { host: env.host } : {}),
         ...(env?.source ? { source: env.source } : {}),
       };
-    });
+    }), ...destinationTests];
+    if (destinationTests.length) log(`Sample: ${destinationTests.length} parser test case(s) appended as destination_test events — scored, never counted as vendor lines or golden evidence.`);
     const resume = opts.resume;
     const stopAfter = opts.stopAfter;
     // A caller that passes neither option is a regular caller and gets the
@@ -1128,7 +1600,19 @@ export async function buildStagedPipeline(
         ...(r.stage === 'extraction' ? { bytesIn, rawBytesIn: bytesIn } : {}),
       };
     };
-    const emit = (r: StagedStageResult) => {
+    // The extraction inspection for the trace: run on the sample, the stage's FULL
+    // output (not the 3-event preview), its functions and the winner's sanitizer
+    // report. Diagnostics only — a throwing inspector leaves it absent, never
+    // fails the build.
+    const inspectStage = (out: any[], functions: any[], sanitizer?: { dropped: string[]; renamed: string[] }): ExtractionInspection | undefined => {
+      try {
+        return runInspector({ sampleEvents: rawEvents, output: out, functions, sanitizer });
+      } catch (e) {
+        log(`[extraction] inspection unavailable (${errText(e)}).`);
+        return undefined;
+      }
+    };
+    const emit = (r: StagedStageResult, inspection?: ExtractionInspection) => {
       const now = performance.now();
       r.stats = {
         durationMs: Math.round(now - stageClock),
@@ -1136,7 +1620,7 @@ export async function buildStagedPipeline(
       };
       stageClock = now;
       stages.push(r);
-      traceRecorder.recordStage(r);
+      traceRecorder.recordStage(r, r.stage === 'extraction' ? inspection : undefined);
       opts.onStage?.(r);
       publishTrace();
     };
@@ -1213,9 +1697,13 @@ export async function buildStagedPipeline(
     // resumed invocation starting from `false` would re-run pack CREATION and
     // throw away the pipelines the earlier invocations deployed into it.
     let firstDone = resume?.packDeployed === true;
-    const xsiamBreakerYml = isXsiam
+    const xsiamOnlyBreakerYml = isXsiam
       ? buildXsiamBreakerYml(resolveXsiamForBuild(sourcetype, sampleEvents).breakerRulesets)
       : null;
+    // The TA's breaker ruleset (spec 300) joins the pack's default/breakers.yml (distinct ruleset names).
+    const packTaIndexTime = taIndexTime ?? ((opts.allFormats || []).includes(SPLUNK_TA_FORMAT) ? taIndexTimeFor(opts.splunkTa) : null);
+    const taBreakerYml = packTaIndexTime?.translation.breaker ? yamlStringify(taBreakerRuleset(packTaIndexTime.translation.breaker)) : null;
+    const xsiamBreakerYml = [xsiamOnlyBreakerYml, taBreakerYml].filter(Boolean).join('\n') || null;
     const deployStage = async (functions: any[]) => {
       // THE choke point: every pack create, pipeline add and candidate patch in
       // this builder goes through here, so one check covers every write.
@@ -1229,17 +1717,31 @@ export async function buildStagedPipeline(
           // Skip re-uploading the shared sourcetype sample when a sibling format
           // already put it in the pack (uploadSample:false). Still pass sampleName
           // so the pipeline references the existing shared sample for preview.
-          const addSample = (opts.uploadSample ?? true) ? sampleData : undefined;
+          // A pipeline with destination_test events always uploads its OWN sample.
+          const addSample = (opts.uploadSample ?? true) || destinationTests.length ? sampleData : undefined;
           await deploy({
             mode: 'add-pipeline', packId, pipelineId, workerGroup: group, packageJson,
             pipelineYml: JSON.stringify(conf), pipelineConf: conf,
             sourcetype, routeFilter, sampleData: addSample, sampleName, referenceLookups, deferDeploy: true,
             breakerYml: xsiamBreakerYml,
+            // Spec 299: every splunk_ta / nextgen_parser card gets its `_usage_optimized` pipeline,
+            // not only the one that creates the pack (`{}` unless the mode is on and the plan verified).
+            ...opts.usageFields?.(pipelineId, conf),
           }, log);
         } else {
           // Pack README (with the build-number footer) — attached only here, on
           // pack creation. Regenerated via buildPackReadme so the staged path
           // ships the same README the interactive buildPack() produces.
+          // Some format of this pack is splunk_ta (shared by the TA files and the README below).
+          const taPk = isSplunkTaDest || (opts.allFormats || []).includes(SPLUNK_TA_FORMAT);
+          const taPackFiles = opts.splunkTa?.files?.length && taPk
+            ? [...taPackEntries(opts.splunkTa.files, opts.splunkTa.appId || taAppIdOf(opts.splunkTa.files)), ...(packTaIndexTime?.searchTime?.files ?? [])]
+            : [];
+          // A custom NG SIEM parser lives in the pack too (never in config/, logs, AI prompts or pools).
+          // Files only enter a pack on creation (add-pipeline can't write them), so — like the
+          // Splunk TA above — the pipeline that creates the pack stores the parser whenever ANY
+          // format of the pack is `nextgen_parser`, not only when it is this pipeline's own.
+          const parserPackFiles = ngsiemParserPackEntries(packNgsiemParser(ngsiemParser, opts));
           const readme = buildPackReadme({
             sourcetype, destFormat, allFormats: opts.allFormats,
             packName: packageJson?.name || packId,
@@ -1247,13 +1749,22 @@ export async function buildStagedPipeline(
             routeFilter, workerGroup: group,
             reductionToggles: rt, allowCodeFunctions: allowCode,
             pipelineId, cimModel, sampleEvents, outputSourcetype,
+            // The pack README documents a splunk_ta pipeline of the pack, whichever
+            // pipeline creates the pack.
+            ...(opts.splunkTa && taPk
+              ? { taIndexTimeKeys: opts.splunkTa.indexTimeKeys || [], taSource: { source: opts.splunkTa.source, sourceFromEvent: opts.splunkTa.sourceFromEvent }, taIndexTime: packTaIndexTime, taSearchTimeReadme: packTaIndexTime?.searchTimeReadme ?? null } : {}),
           });
+          // The `_usage_optimized` pipeline (spec 299): `{}` unless the mode is on and the plan verified.
+          const uf = opts.usageFields?.(pipelineId, conf);
           await deploy({
             mode: 'new', packId, pipelineId, workerGroup: group, packageJson,
-            routeYml: stagedPackRouteYml(pipelineId, opts.routeFilter),
+            routeYml: stagedPackRouteYml(pipelineId, opts.routeFilter, uf),
+            ...uf,
             pipelineYml: JSON.stringify(conf), pipelineConf: conf,
             sourcetype, routeFilter, sampleData, sampleName, referenceLookups, deferDeploy: true,
-            readme,
+            readme: opts.usageReadme?.(pipelineId, readme) ?? readme,
+            // The TA the user supplied, kept in the pack so a rebuild reloads it (never in config/, logs or goldens).
+            ...(taPackFiles.length || parserPackFiles.length ? { taFiles: [...taPackFiles, ...parserPackFiles] } : {}),
             breakerYml: xsiamBreakerYml,
           }, log);
         }
@@ -1261,6 +1772,11 @@ export async function buildStagedPipeline(
         artifact.packDeployed = true;
       } else {
         await patchPipeline(packId, pipelineId, group, conf);
+        // Spec 299: `<base>_usage_optimized` was built from the first (extraction) conf, by the 'new' or
+        // the 'add-pipeline' deploy; every later write re-derives it from THIS conf, so it stays the
+        // base pipeline + the verified rewrite.
+        const uo = opts.usageFields?.(pipelineId, conf).usageOptimized;
+        if (uo) await patchPipeline(packId, uo.pipelineId, group, uo.pipelineConf);
       }
     };
     const preview = async () => {
@@ -1351,9 +1867,10 @@ export async function buildStagedPipeline(
           )) {
             log(`[schematizer] rejected: extraction ${sExt.score ?? 'n/a'} / mapping ${sMap.score ?? 'n/a'} did not meet ${thr.extraction}/${thr.mapping}; falling back to independent stages.`);
           } else {
-            const extractionStage: StagedStageResult = { stage: 'extraction', source: 'copilot', score: sExt.score, band: sExt.band, reasons: [`Cribl schematizer (${schema.schemaId || destFormat}) — one combined build. ${sExt.reasons[0] || ''}`], out };
-            emit(extractionStage);
-            const mappingStage: StagedStageResult = { stage: 'mapping', source: 'copilot', score: sMap.score, band: sMap.band, reasons: [`Cribl schematizer (${schema.schemaId || destFormat}) — one combined build. ${sMap.reasons[0] || ''}`], out, detail: mappingsFromFns(schemaFns) };
+            const sz = `Cribl schematizer (${schema.schemaId || destFormat}) — one combined build. `;
+            const extractionStage: StagedStageResult = { stage: 'extraction', source: 'copilot', score: sExt.score, band: sExt.band, reasons: [sz + (sExt.reasons[0] || '')], out };
+            emit(extractionStage, inspectStage(out, schemaFns));
+            const mappingStage: StagedStageResult = { stage: 'mapping', source: 'copilot', score: sMap.score, band: sMap.band, reasons: [sz + (sMap.reasons[0] || '')], out, detail: mappingsFromFns(schemaFns) };
             emit(mappingStage);
             log('[schematizer] combined pipeline accepted for this build only; stage golden caches remain unchanged.');
             // Optimization runs on top of the schematizer pipeline; then finish
@@ -1389,7 +1906,13 @@ export async function buildStagedPipeline(
     // `measured` = the candidate deployed and its preview was scored. A candidate
     // Cribl rejected (or a deploy that timed out) still RANKS as 0, but is not a
     // measurement of it — so it never becomes a reuse verdict (golden-trust R5).
-    type ScoredExtraction = { source: ExpStageResult['source']; fns: any[]; out: any[]; score: number; scoreRaw: number | null; band: ExpStageResult['band']; reasons: string[]; measured?: boolean };
+    // `sanitizer` = the sanitizeCriblFunctions report ({ dropped, renamed }) for an
+    // AI candidate, kept so the winner's report reaches the extraction inspection.
+    type ExtSanitizerReport = { dropped: string[]; renamed: string[] };
+    type ScoredExtraction = { source: ExpStageResult['source']; fns: any[]; out: any[]; score: number; scoreRaw: number | null; band: ExpStageResult['band']; reasons: string[]; sanitizer?: ExtSanitizerReport; measured?: boolean; reliability?: ReliabilityAudit; parseExamples?: ParseExamplesUse };
+    // An AI candidate's reference-parser use (spec 295) rides on the candidate
+    // itself, so it is reported only when THAT candidate wins.
+    type ExtCandidate = { source: ExpStageResult['source']; label: string; fns: any[]; sanitizer?: ExtSanitizerReport; parseExamples?: ParseExamplesUse };
     async function runExtractionStage(): Promise<PreparedExtraction> {
     let best1: ScoredExtraction | null = null;
     let extractionFns: any[];
@@ -1398,6 +1921,10 @@ export async function buildStagedPipeline(
     let s1: { score: number | null; band: ExpStageResult['band']; reasons: string[] };
     let extractedRealFieldCount: number;
     let extractionProducedFields: boolean;
+    // The reused extraction's sanitizer report (best1 stays null on that path).
+    let reusedSanitizer: ExtSanitizerReport | undefined;
+    let reusedParseExamples: ParseExamplesUse | undefined;
+    let complexity: ExtractionComplexity | null = null;
     if (reuseExtraction) {
       // FAST PATH: reuse the extraction the orchestrator computed once for this
       // sourcetype. Still deploy the shared parser onto THIS pipeline (creates it
@@ -1405,13 +1932,17 @@ export async function buildStagedPipeline(
       // no candidate loop, no AI calls, no golden re-save.
       const pe = opts.preparedExtraction!;
       extractionFns = pe.fns; extSource = pe.source; out1 = pe.out;
+      reusedSanitizer = pe.sanitizer;
+      reusedParseExamples = pe.parseExamples;
       s1 = { score: pe.score, band: pe.band, reasons: pe.reasons };
       await deployStage(extractionFns);
       extractedRealFieldCount = out1[0] ? Object.keys(out1[0]).filter(k => k !== '_raw' && !k.startsWith('__') && !k.startsWith('cribl_')).length : 0;
       extractionProducedFields = extractedRealFieldCount > 0;
       log(`[extraction] reused pack extraction (${extSource}, score ${s1.score ?? 'not measurable'}) — computed once for ${sourcetype}, shared across this pack's formats.`);
     } else {
-    const extCandidates: { source: ExpStageResult['source']; label: string; fns: any[] }[] = [];
+    const extCandidates: ExtCandidate[] = [];
+    complexity = scoreExtractionComplexity(rawEvents);
+    log(`[extraction] complexity ${complexity.level} (${complexity.score}): ${complexity.reasons.join('; ')}`);
     // The stored extraction golden that entered the contest, with its store key —
     // so its verdict can be written back (observeReuse).
     let goldenExtFound: Awaited<ReturnType<typeof findGoldenPartForSourcetype>> = null;
@@ -1461,7 +1992,9 @@ export async function buildStagedPipeline(
           if (pk?.length) staticCand = { source: 'static', label: 'built-in / pack parser', fns: pk };
         } catch { /* none */ }
       }
-      // Ordering matters because the loop early-breaks at SATISFIED. For a MAPPED
+      // Ordering matters because, at SATISFIED, the loop keeps the earlier
+      // candidate: it breaks for a reliable lead, and past a non-fragile lead it
+      // only deploys a MORE reliable candidate (selectExtraction). For a MAPPED
       // schema destination (CIM/OCSF/ECS/CEF/CSL) the downstream mapper reads the
       // CANONICAL field model (src_ip/dest_port/session_id…). The curated golden
       // and static parsers emit exactly those names; the stock Search datatype
@@ -1470,7 +2003,7 @@ export async function buildStagedPipeline(
       // So try curated-first for schema dests, and Search-first for raw/JSON where
       // no mapping happens and the datatype's native names are the desired output.
       const isMappedSchema = ![
-        'json', 'manual', 'raw', 'raw_fields', 'passthrough', '',
+        'json', 'manual', 'raw', 'raw_fields', 'passthrough', SPLUNK_TA_FORMAT, '',
       ].includes(destFormat);
       // Parser already AI-generated ONCE by prepareSource for this source — the
       // single source of truth for an unknown source's extraction. Added as a
@@ -1478,17 +2011,31 @@ export async function buildStagedPipeline(
       // early-break) so we never RE-RUN the AI parse per format. That per-format
       // re-derivation was the slowness; for unknown sources with no static parser
       // it also let each format fall to a JSON-serde fallback that scored 0.
-      let preparedCand: { source: ExpStageResult['source']; label: string; fns: any[] } | null = null;
+      let preparedCand: ExtCandidate | null = null;
       if (opts.preparedParseFns?.length) {
         const sanitized = sanitizeCriblFunctions(opts.preparedParseFns, sanitizeOpts);
-        if (sanitized.dropped.length) {
-          log(`[extraction] sanitized prepared AI parse: ${sanitized.dropped.length} unsafe item(s) fixed/dropped.`);
+        const note = describeSanitized(sanitized);
+        if (note) log(`[extraction] sanitized prepared AI parse: ${note}`);
+        preparedCand = { source: 'ai', label: 'prepared AI parse', fns: sanitized.functions, sanitizer: { dropped: sanitized.dropped, renamed: sanitized.renamed },
+          ...(opts.preparedParseExamples ? { parseExamples: opts.preparedParseExamples } : {}) };
+      }
+      // A JSON object inside a frame (`<46>… host tag {…} Trailer{k="v"}`) needs
+      // no AI: frame regex + JSON Parser + name cleanup + trailer kvp
+      // (src/framed-json-extraction.ts). Only for a source with no parser of its
+      // own — it competes with the AI parse and goes before it, so a clean
+      // deterministic read can satisfy the stage without the AI's answer winning
+      // a tie.
+      // Labelled `planned (<formats>)`, e.g. `planned (syslog + json + kvp)`.
+      let plannedCand: { source: ExpStageResult['source']; label: string; fns: any[] } | null = null;
+      if (!staticCand && !searchCand) {
+        const plan = planExtraction(rawEvents);
+        if (plan) {
+          plannedCand = { source: 'static', label: plannedLabel(plan.complexity), fns: sanitizeCriblFunctions(plan.functions, sanitizeOpts).functions };
         }
-        preparedCand = { source: 'ai', label: 'prepared AI parse', fns: sanitized.functions };
       }
       const ordered = isMappedSchema
-        ? [goldenCand, staticCand, searchCand, preparedCand]
-        : [searchCand, goldenCand, staticCand, preparedCand];
+        ? [goldenCand, staticCand, searchCand, plannedCand, preparedCand]
+        : [searchCand, goldenCand, staticCand, plannedCand, preparedCand];
       // A golden or AI extraction for a Windows channel gets the OCSF class
       // dispatcher its built-in parser carries (withWindowsOcsfDispatch).
       for (const c of ordered) if (c) extCandidates.push({ ...c, fns: withWindowsOcsfDispatch(sourcetype, c.fns) });
@@ -1496,10 +2043,16 @@ export async function buildStagedPipeline(
     // If prepareSource already produced the AI parse, treat AI as "tried" so the
     // fallback re-run below doesn't fire a duplicate AI call for the same source.
     let aiParseTried = !!(opts.preparedParseFns && opts.preparedParseFns.length);
-    const buildAiParseCandidate = async (model?: string) => {
+    // `guided` = the ONE guided call's complexityGuidance text (spec 293), passed
+    // even for a simple event; otherwise the usual merged guidance.
+    const buildAiParseCandidate = async (model?: string, guided?: string) => {
       aiParseTried = true;
+      const op = (opts.parseGuidance || '').trim();
+      const guidance = guided ? (op ? `${op}\n\n${guided}` : guided) : mergeParseGuidance(opts.parseGuidance, complexity);
       try {
-        const parse = await resolveParseFunctions({ sourcetype, sampleEvents, log, model, sourceMode: opts.sampleSourceMode, sanitised: opts.sampleSanitised, ops: opts.ops });
+        // The guided call must reach the AI: replaying the stored extraction
+        // golden here would re-deploy the fragile golden it is meant to replace.
+        const parse = await resolveParseFunctions({ sourcetype, sampleEvents, log, model, sourceMode: opts.sampleSourceMode, sanitised: opts.sampleSanitised, guidance, skipReplay: !!guided, ops: opts.ops, neighbourOps: opts.neighbourOps });
         if (parse.aiParseFns?.functions?.length) {
           // AI parse output MUST pass the Cribl-safety sanitizer before deploy —
           // reasoning models (opus-5) emit regex_extract with `regexList` as a
@@ -1507,8 +2060,10 @@ export async function buildStagedPipeline(
           // (unslashed) regex literals, unsafe eval, etc. Without this the whole
           // ~30s AI attempt is wasted on a 500 at pipeline-write.
           const sanitized = sanitizeCriblFunctions(parse.aiParseFns.functions, sanitizeOpts);
-          if (sanitized.dropped.length) log(`[extraction] sanitized AI parse: ${sanitized.dropped.length} unsafe item(s) fixed/dropped.`);
-          return { source: 'ai' as ExpStageResult['source'], label: model ? `AI parse (${model})` : 'AI parse', fns: withWindowsOcsfDispatch(sourcetype, sanitized.functions) };
+          const note = describeSanitized(sanitized);
+          if (note) log(`[extraction] sanitized AI parse: ${note}`);
+          return { source: 'ai' as ExpStageResult['source'], label: model ? `AI parse (${model})` : 'AI parse', fns: withWindowsOcsfDispatch(sourcetype, sanitized.functions), sanitizer: { dropped: sanitized.dropped, renamed: sanitized.renamed },
+            ...(parse.parseExamples ? { parseExamples: parse.parseExamples } : {}) } as ExtCandidate;
         }
       } catch { /* */ }
       return null;
@@ -1516,8 +2071,8 @@ export async function buildStagedPipeline(
     // The AI parse branch above swallows its own failures too (an unusable
     // parser degrades to the deterministic candidates), so the deadline is
     // asked directly rather than inferred from an error that never arrives.
-    const buildAiCandidate = async (model?: string) => {
-      const candidate = await buildAiParseCandidate(model);
+    const buildAiCandidate = async (model?: string, guidance?: string) => {
+      const candidate = await buildAiParseCandidate(model, guidance);
       ensureLive('scoring the AI parse candidate');
       return candidate;
     };
@@ -1526,7 +2081,8 @@ export async function buildStagedPipeline(
     // be measured at all. Keeping only the ranking number defeated the
     // "NOT MEASURABLE ≠ FAILED" rule below: scoreStage returned null, `?? 0`
     // turned it into a hard 0, and the user saw a stage that had failed.
-    const tryExt = async (c: { source: ExpStageResult['source']; label: string; fns: any[] }) => {
+    const tryExt = async (c: ExtCandidate): Promise<ScoredExtraction> => {
+      const pex: { parseExamples?: ParseExamplesUse } = c.parseExamples ? { parseExamples: c.parseExamples } : {};
       log(`[extraction] trying ${c.label}…`);
       // Keep the vendor's own token for anything the parser normalizes in place
       // (`action = action === 'ACCEPT' ? 'allowed' : …` destroys ACCEPT), so a
@@ -1542,45 +2098,32 @@ export async function buildStagedPipeline(
         const out = await preview();
         const s = scoreStage('extraction', destFormat, sourcetype, rawEvents, out, []);
         log(`[extraction] ${c.label}: score ${s.score ?? 'not measurable'}`);
-        return { source: c.source, fns: c.fns, out, score: s.score ?? 0, scoreRaw: s.score, band: s.band, reasons: s.reasons, measured: true } satisfies ScoredExtraction;
+        return { source: c.source, fns: c.fns, out, score: s.score ?? 0, scoreRaw: s.score, band: s.band, reasons: s.reasons, sanitizer: c.sanitizer, ...pex, measured: true } satisfies ScoredExtraction;
       } catch (e) {
-        log(`[extraction] ${c.label} FAILED to deploy (${e instanceof Error ? e.message : String(e)}) — skipping.`);
+        log(`[extraction] ${c.label} FAILED to deploy (${errText(e)}) — skipping.`);
         // A candidate Cribl rejected IS measured — it produced nothing. 0, not null.
-        return { source: c.source, fns: c.fns, out: [], score: 0, scoreRaw: 0, band: 'fail' as const, reasons: [`Candidate rejected by Cribl: ${e instanceof Error ? e.message : String(e)}`] } satisfies ScoredExtraction;
+        return { source: c.source, fns: c.fns, out: [], score: 0, scoreRaw: 0, band: 'fail' as const, reasons: [`Candidate rejected by Cribl: ${errText(e)}`], sanitizer: c.sanitizer, ...pex } satisfies ScoredExtraction;
       }
     };
-    for (const c of extCandidates) {
-      const scored = await tryExt(c);
-      if (c.source === 'golden' && scored.measured) await observeReuse(goldenExtFound, 'extraction', scored.scoreRaw, scored.band);
-      if (!best1 || scored.score > best1.score) best1 = scored;
-      if (best1.score >= SATISFIED) break;
-    }
-    if (!noAi && !isNativePass && (best1?.score ?? 0) < SATISFIED && !aiParseTried) {
-      const aiC = await buildAiCandidate(qSettings.normalModel);
-      if (aiC) {
-        const scored = await tryExt(aiC);
-        if (!best1 || scored.score > best1.score) best1 = scored;
-      }
-    }
-    // Second-model retry: only worth a second ~30s reasoning call when the first
-    // result is within STRIKING DISTANCE of the golden threshold. A second model
-    // reliably closes a small gap (observed: mapping 83→100) but NOT a large one
-    // (observed: 20→50, 43→57 — both still failed, the extra call was pure cost).
-    // Skip the retry when the gap is too large to plausibly clear; the best-effort
-    // result is stored either way. RETRY_REACH is the max gap we'll pay to close.
-    const RETRY_REACH = 25;
-    const extScore = best1?.score ?? 0;
-    if (!noAi && !isNativePass && secondModel && extScore < thr.extraction && extScore >= thr.extraction - RETRY_REACH) {
-      log(`[extraction] ${extScore} is within ${RETRY_REACH} of golden ${thr.extraction} — retrying with second model ${secondModel}…`);
-      const aiC2 = await buildAiCandidate(secondModel);
-      if (aiC2) {
-        const scored = await tryExt(aiC2);
-        if (!best1 || scored.score > best1.score) best1 = scored;
-      }
-    }
+    // Every scored candidate is graded (spec 293); the grade decides the winner
+    // among working candidates and the early break, never the score.
+    const cx = complexity;
+    const auditFor = (fns: any[]) => auditExtractionReliability(fns, cx, rawEvents);
+    const selected = await selectExtraction({
+      extCandidates, tryExt, audit: auditFor,
+      aiParse: ({ model, guidance }) => buildAiCandidate(model, guidance),
+      onScored: async (c, scored) => {
+        if (c.source === 'golden' && scored.measured) await observeReuse(goldenExtFound, 'extraction', scored.scoreRaw, scored.band);
+      },
+      noAi, isNativePass, aiParseTried, satisfied: SATISFIED, extractionThreshold: thr.extraction,
+      normalModel: qSettings.normalModel, secondModel, guidance: complexityGuidance(cx), log,
+    });
+    best1 = selected.best1;
+    aiParseTried = selected.aiParseTried;
     extractionFns = best1 ? best1.fns : (isNativePass ? [] : getParserForSourcetype(sourcetype, allowCode));
     extSource = best1 ? best1.source : (isXsiam ? 'copilot' : (isPassthrough ? 'none' : 'static'));
-    if (best1 && extCandidates[extCandidates.length - 1]?.fns !== best1.fns) await deployStage(extractionFns);
+    // The live pipeline holds whatever was tried LAST — redeploy the winner when that lost.
+    if (best1 && selected.lastTried !== best1) await deployStage(extractionFns);
     out1 = best1 ? best1.out : [];
     s1 = best1
       ? { score: best1.scoreRaw, band: best1.band, reasons: best1.reasons }
@@ -1596,14 +2139,18 @@ export async function buildStagedPipeline(
       log(`[extraction] produced no fields — retrying AI parse with format-aware prompt…`);
       const aiRetry = await buildAiCandidate(qSettings.normalModel);
       if (aiRetry) {
-        const scored = await tryExt(aiRetry);
-        if (scored.score > (best1?.score ?? 0)) {
+        const tried = await tryExt(aiRetry);
+        const scored: ScoredExtraction = { ...tried, reliability: auditFor(tried.fns) };
+        if (!best1 || preferCandidate(scored, best1)) {
           best1 = scored;
           extractionFns = scored.fns; extSource = scored.source;
           out1 = scored.out; s1 = { score: scored.scoreRaw, band: scored.band, reasons: scored.reasons };
           extractedRealFieldCount = out1[0] ? Object.keys(out1[0]).filter(k => k !== '_raw' && !k.startsWith('__') && !k.startsWith('cribl_')).length : 0;
           extractionProducedFields = extractedRealFieldCount > 0;
           if (extractionProducedFields) await deployStage(extractionFns);
+        } else if (best1) {
+          // The retry lost but is what is live — put the winner back.
+          await deployStage(extractionFns);
         }
       }
     }
@@ -1620,9 +2167,13 @@ export async function buildStagedPipeline(
           const field = gateField(cov, group, lagging);
           if (!field) { log(`[extraction] no field separates event ${group.map(i => i + 1).join(', ')} from the handled ones — not gated.`); continue; }
           let extra = jsonExtraction(rawEvents, group, fns);
-          if (!extra && !noAi) {
+          // Only the group's vendor lines may reach the AI — a parser test case
+          // (destination_test) never does, even when it is the one left behind.
+          const aiGroup = group.filter(isVendorEvent);
+          if (!extra && !noAi && !aiGroup.length) log(`[extraction] event ${group.map(i => i + 1).join(', ')} are parser test cases only — never sent to AI; not gated.`);
+          if (!extra && !noAi && aiGroup.length) {
             try {
-              const parse = await resolveParseFunctions({ sourcetype, sampleEvents: group.map(i => rawEvents[i]).join('\n'), log, model: qSettings.normalModel, sourceMode: opts.sampleSourceMode, sanitised: opts.sampleSanitised, forceAi: true, ops: opts.ops });
+              const parse = await resolveParseFunctions({ sourcetype, sampleEvents: aiGroup.map(i => rawEvents[i]).join('\n'), log, model: qSettings.normalModel, sourceMode: opts.sampleSourceMode, sanitised: opts.sampleSanitised, forceAi: true, ops: opts.ops });
               if (parse.aiParseFns?.functions?.length) extra = sanitizeCriblFunctions(parse.aiParseFns.functions, sanitizeOpts).functions;
             } catch { /* reported below */ }
             ensureLive('scoring the per-event gap extraction');
@@ -1631,9 +2182,9 @@ export async function buildStagedPipeline(
         }
         let fixed = false;
         if (fns !== extractionFns) {
-          const scored = await tryExt({ source: extSource, label: `${extSource} + gated extraction for ${lagging.length} left-behind event(s)`, fns });
+          const scored = await tryExt({ source: extSource, label: `${extSource} + gated extraction for ${lagging.length} left-behind event(s)`, fns, sanitizer: best1.sanitizer, parseExamples: best1.parseExamples });
           if (acceptAugmented(cov, perEventCoverage(rawEvents, scored.out), lagging, best1.score, scored.score)) {
-            best1 = scored; fixed = true;
+            best1 = { ...scored, reliability: auditFor(scored.fns) }; fixed = true;
             extractionFns = scored.fns; out1 = scored.out;
             s1 = { score: scored.scoreRaw, band: scored.band, reasons: scored.reasons };
             extractedRealFieldCount = out1[0] ? Object.keys(out1[0]).filter(k => k !== '_raw' && !k.startsWith('__') && !k.startsWith('cribl_')).length : 0;
@@ -1644,19 +2195,40 @@ export async function buildStagedPipeline(
           }
         }
         const still = fixed ? laggingEvents(perEventCoverage(rawEvents, out1) || []) : lagging;
-        if (still.length) s1 = { ...s1, reasons: [...s1.reasons, lagReason(rawEvents, still, rawEvents.length, false)] };
-        else if (fixed) s1 = { ...s1, reasons: [...s1.reasons, lagReason(rawEvents, lagging, rawEvents.length, true)] };
+        if (still.length) s1 = { ...s1, reasons: [...s1.reasons, lagReason(reportedRawEvents, still, rawEvents.length, false)] };
+        else if (fixed) s1 = { ...s1, reasons: [...s1.reasons, lagReason(reportedRawEvents, lagging, rawEvents.length, true)] };
       }
     }
+    // The deployed winner's grade, on every path that set it (loop, no-fields
+    // retry, gated extraction). Reasons only: score and band stay as scored.
+    const winnerAudit = (best1 as ScoredExtraction | null)?.reliability;
+    if (!isNativePass && winnerAudit) s1 = { ...s1, reasons: [...s1.reasons, ...extractionMethodReasons(winnerAudit)] };
     } // end of the compute-extraction (non-reuse) branch
     if (!isNativePass && !extractionCarriedSourceData(s1.score)) {
       log(`[extraction] ⚠ carried NO source values into named fields (score ${s1.score ?? 'not measurable'}${extractionProducedFields ? `; ${extractedRealFieldCount} field name(s) present, but empty or constant` : '; no named fields at all'}) — mapping cannot carry real data; its score will be capped and no golden stored.`);
     }
-    emit({ stage: 'extraction', source: extSource, score: s1.score, band: s1.band, reasons: s1.reasons, out: out1 });
+    // The winner's sanitizer report (none for a deterministic candidate) travels
+    // with the full output into the trace's inspection. On the reuse path it is
+    // the report the pack-level extraction carried from ITS winner.
+    const extSanitizer: ExtSanitizerReport | undefined = (best1 as ScoredExtraction | null)?.sanitizer ?? reusedSanitizer;
+    const cxReason = complexity ? complexityReason(complexity) : null;
+    if (cxReason) s1 = { ...s1, reasons: [...s1.reasons, cxReason] };
+    const traceComplexity = complexityForTrace(complexity);
+    const traceReliability = reliabilityForTrace((best1 as ScoredExtraction | null)?.reliability);
+    if (taIndexTime && isPassthrough) {
+      s1 = { ...s1, score: null, band: 'na', reasons: [taIndexTime.searchTime
+        ? "The TA's extractions run in the Shape stage with the rest of the TA, and are scored there against what the TA produces in Splunk."
+        : "Splunk's TA extracts the fields at search time; the pack keeps _raw so it can. That is checked in the Shape stage."] };
+    }
+    emit({ stage: 'extraction', source: extSource, score: s1.score, band: s1.band, reasons: s1.reasons, out: out1,
+      ...(traceComplexity ? { complexity: traceComplexity } : {}), ...(traceReliability ? { reliability: traceReliability } : {}) },
+      inspectStage(out1, extractionFns, extSanitizer));
     // XSIAM / passthrough add no parser → nothing to store as an extraction golden.
     // When reusing the pack-level extraction, the FIRST format build already saved
     // + published this golden — re-saving here is redundant (and idempotent), so skip.
-    if (!isNativePass && !reuseExtraction && extSource !== 'golden' && (s1.score ?? 0) >= thr.extraction) {
+    if (destinationTests.length && !isNativePass && !reuseExtraction && extSource !== 'golden' && (s1.score ?? 0) >= thr.extraction) {
+      log('[extraction] not stored as golden: the score includes destination_test lines (parser test cases), which are not vendor evidence.');
+    } else if (!isNativePass && !reuseExtraction && extSource !== 'golden' && (s1.score ?? 0) >= thr.extraction) {
       const contract = validateExtractionStage(extractionFns);
       if (contract.valid) {
         ensureLive('storing the verified extraction golden');
@@ -1672,7 +2244,13 @@ export async function buildStagedPipeline(
         log(`[extraction] NOT stored: parser-only contract failed (${contract.reasons.join('; ')}).`);
       }
     }
-    return { fns: extractionFns, out: out1, score: s1.score, band: s1.band, reasons: s1.reasons, source: extSource, extractionClass };
+    // The WINNER's reference-parser use (spec 295) — the base AI parse it came
+    // from; a gated gap pass on top never asks with examples (forceAi). Only an
+    // AI-sourced extraction carries it: a golden/static/search winner reports none.
+    const extParseExamples: ParseExamplesUse | undefined = extSource === 'ai'
+      ? ((best1 as ScoredExtraction | null)?.parseExamples ?? reusedParseExamples) : undefined;
+    return { fns: extractionFns, out: out1, score: s1.score, band: s1.band, reasons: s1.reasons, source: extSource, extractionClass,
+      ...(extSanitizer ? { sanitizer: extSanitizer } : {}), ...(extParseExamples ? { parseExamples: extParseExamples } : {}) };
     }
 
     // ---- STAGE 2: MAPPING (golden → Copilot → AI → static) ----
@@ -1713,7 +2291,8 @@ export async function buildStagedPipeline(
       // NG SIEM maps nothing: the minimal envelope + vendor tag that the drops and
       // routing read, all removed again by the restore. No golden, Copilot or AI
       // candidate — each would be an OCSF mapping the destination never receives.
-      mappingFns = getMappingFunctions(sourcetype, destFormat);
+      // nextgen_parser adds the parser's literal tag values as routing hints.
+      mappingFns = getMappingFunctions(sourcetype, destFormat, { ngsiemParser });
       mapSource = 'static';
       mapDetail = mappingsFromFns(mappingFns);
       await deployStage([...extractionFns, ...mappingFns]);
@@ -1721,7 +2300,11 @@ export async function buildStagedPipeline(
       s2 = scoreStage('mapping', destFormat, sourcetype, rawEvents, out2, out1);
     } else if (!isSchema) {
       mapSource = 'none';
-      s2 = { score: null, band: 'na', reasons: [`Destination "${destFormat || 'JSON'}" has no schema — serialized as-is.`] };
+      s2 = { score: null, band: 'na', reasons: [taIndexTime?.searchTime
+        ? "Splunk TA: nothing to map — the fields keep the TA's own names, as Splunk would show them."
+        : taIndexTime
+          ? "Splunk TA: nothing to map — the TA names the fields at search time."
+          : `Destination "${destFormat || 'JSON'}" has no schema — serialized as-is.`] };
     } else {
       const mapCandidates: { source: ExpStageResult['source']; label: string; fns: any[]; detail: typeof mapDetail }[] = [];
       const goldenMapFound = await findGoldenPartForSourcetype(getGoldenPart, 'mapping', sourcetype, destFormat, sampleWire).catch(() => null);
@@ -1749,7 +2332,7 @@ export async function buildStagedPipeline(
       const buildAiMap = async (model?: string) => {
         aiMapTried = true;
         const parsedNames = realExtractedFields.length > 0 ? realExtractedFields : getParserFieldNames(sourcetype);
-        const m = await aiMapping(sourcetype, destFormat, rawEvents.slice(0, 15).join('\n'), undefined, parsedNames.length ? parsedNames : undefined, undefined, model, isCimFormat(destFormat) ? cimModel : undefined).catch(() => null);
+        const m = await aiMapping(sourcetype, destFormat, vendorRawEvents.slice(0, 15).join('\n'), undefined, parsedNames.length ? parsedNames : undefined, undefined, model, isCimFormat(destFormat) ? cimModel : undefined).catch(() => null);
         // `.catch(() => null)` swallows an aborted request, so ask the signal.
         ensureLive('building the AI mapping candidate');
         if (m?.mappings?.length) return { source: 'ai' as ExpStageResult['source'], label: model ? `AI mapping (${model})` : 'AI mapping', fns: buildAiMappingFunctions(m, sourcetype, destFormat, outputSourcetype), detail: m.mappings.map((x: any) => ({ from: x.sourceField || '', to: x.destField, expr: String(x.expression ?? x.sourceField ?? '') })) };
@@ -1805,8 +2388,8 @@ export async function buildStagedPipeline(
           log(`[mapping] ${c.label}: score ${s.score ?? 'n/a'}`);
           return { source: c.source, fns: c.fns, detail: c.detail, out, score: s.score ?? 0, scoreRaw: s.score, band: s.band, reasons: s.reasons, inputValid: true, measured: true } satisfies ScoredMapping;
         } catch (e) {
-          log(`[mapping] ${c.label} FAILED to deploy (${e instanceof Error ? e.message : String(e)}) — skipping.`);
-          return { source: c.source, fns: c.fns, detail: c.detail, out: out1, score: 0, scoreRaw: 0, band: 'fail' as const, reasons: [`Candidate rejected by Cribl: ${e instanceof Error ? e.message : String(e)}`], inputValid: true } satisfies ScoredMapping;
+          log(`[mapping] ${c.label} FAILED to deploy (${errText(e)}) — skipping.`);
+          return { source: c.source, fns: c.fns, detail: c.detail, out: out1, score: 0, scoreRaw: 0, band: 'fail' as const, reasons: [`Candidate rejected by Cribl: ${errText(e)}`], inputValid: true } satisfies ScoredMapping;
         }
       };
       for (const c of mapCandidates) {
@@ -1918,6 +2501,8 @@ export async function buildStagedPipeline(
       if (!extractionPassed) {
         // No silent caps: say exactly why a passing mapping was withheld.
         log(`[mapping] ${s2.score} NOT stored as golden: this build's extraction scored ${s1.score ?? 'n/a'} (< ${thr.extraction}), so the mapping is not proven to carry real source data.`);
+      } else if (destinationTests.length) {
+        log(`[mapping] ${s2.score} NOT stored as golden: the score includes destination_test lines (parser test cases), which are not vendor evidence.`);
       } else {
         ensureLive('storing the verified mapping golden');
         const saved = await saveGoldenPart('mapping', goldenSourcetype, destFormat, mappingFns, s2.score!, null, sampleFp, sampleWire, stageEvidence('mapping', s2.score, s2.band));
@@ -2086,7 +2671,7 @@ export async function buildStagedPipeline(
       // nor a byte-reduction bonus. When a drop is live, score the pipeline with
       // every source-optimization action off, then deploy the real one and
       // report the drop rate separately. Final deploy is always the real one.
-      const srcOptLive = srcOpt ? srcOpt.applied.length > 0 : false;
+      const srcOptLive = !!srcOpt?.applied.length;
       let out3: any[];
       let srcOptReason: string | null = null;
       if (srcOptLive) {
@@ -2137,7 +2722,70 @@ export async function buildStagedPipeline(
         if (a.score == null) return { score: null, band: 'na', reasons: a.reasons };
         return { score: a.score, band: a.score >= 85 ? 'good' : a.score >= 60 ? 'warn' : 'fail', reasons: a.reasons };
       };
-      const s3 = isSplunkCsv ? csvGrade() : upstreamPassed
+      // Splunk TA, Cribl pre-parse modes: the TA's search-time layer runs in this stage, so this is
+      // where it is graded — against what the TA produces in Splunk, capped by the share of the TA's
+      // lines the pack really does — and that grade is the pipeline's score.
+      const taGrade = (): { score: number | null; band: ExpStageResult['band']; reasons: string[] } | null => {
+        if (!taIndexTime || !splunkTa?.files?.length) return null;
+        const st = taIndexTime.searchTime;
+        const r = scoreAuthoritative({
+          destFormat: SPLUNK_TA_FORMAT, sourcetype, rawSampleKeys: [], rawEvents, outputEvents: out3,
+          splunkTa: {
+            sourcetype: splunkTa.sourcetype, files: splunkTa.files, ...(st ? { mode: taIndexTime.mode } : {}),
+            ...(splunkTa.indexTimeOff?.length ? { indexTimeOff: splunkTa.indexTimeOff } : {}),
+            ...(splunkTa.sourceFromEvent ? { sourceFromEvent: true } : splunkTa.source ? { source: splunkTa.source } : {}),
+          },
+        });
+        const a = r.splunkTa;
+        const bytes = (xs: unknown[]) => xs.reduce<number>((n, x) => n + String(x ?? '').length, 0);
+        const inB = bytes(rawEvents), outB = bytes(out3.map((e: any) => e?._raw));
+        const kb = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+        if (!st) {
+          // "Splunk parses": the pack does the TA's index-time half; the TA keeps the search-time half,
+          // so the grade is whether the TA can still extract everything from the _raw the pack sends.
+          const items = taIndexTime.translation.items;
+          const off = new Set(splunkTa.indexTimeOff ?? []);
+          const counted = items.filter(i => !off.has(i.key));
+          const done = counted.filter(i => i.state === 'applied').length;
+          const todo = counted.filter(i => i.state !== 'applied');
+          const share = counted.length ? Math.round((100 * done) / counted.length) : 100;
+          const sizeLine = inB ? `_raw on the sample: ${kb(inB)} → ${kb(outB)} (${outB >= inB ? '+' : ''}${Math.round(((outB - inB) / inB) * 100)}%); the TA's fields are extracted in Splunk, so nothing is sent twice.` : null;
+          const itLine = !items.length
+            ? `The TA defines no index-time settings for ${splunkTa.sourcetype}: the pack sends _raw with the TA's sourcetype.`
+            : todo.length
+              ? `${done}/${counted.length} of the TA's index-time settings are done in the pack; ${todo.length} ${todo.length === 1 ? 'is' : 'are'} left to Splunk or to finish by hand (README): ${todo.slice(0, 6).map(i => i.key).join(', ')}${todo.length > 6 ? '…' : ''}. The score is capped at ${share}.`
+              : `${counted.length === 1 ? "The TA's one index-time setting is" : `All ${counted.length} of the TA's index-time settings are`} done in the pack${off.size ? ` (${off.size} switched off in View mapping)` : ''}.`;
+          if (!a || !a.compared) return { score: null, band: 'na', reasons: [`Splunk TA: ${a?.note || 'the TA extracts nothing from this sample to compare'}.`, itLine, ...(sizeLine ? [sizeLine] : [])] };
+          const score = Math.min(Math.round((100 * a.agreeing) / a.compared), share);
+          return {
+            score, band: score >= 85 ? 'good' : score >= 60 ? 'warn' : 'fail',
+            reasons: [
+              `Splunk TA: ${a.agreeing}/${a.compared} field values the TA extracts at search time are still extracted from the _raw the pack sends${a.note ? ` (${a.note})` : ''}.`,
+              itLine,
+              ...(sizeLine ? [sizeLine] : []),
+            ],
+          };
+        }
+        const sizeLine = inB ? `Licensed _raw on the sample: ${kb(inB)} → ${kb(outB)} (${outB >= inB ? '+' : ''}${Math.round(((outB - inB) / inB) * 100)}%)${st.output === 'json' ? '; the TA fields are in _raw as JSON' : '; the TA fields travel as indexed fields, which Splunk does not meter'}.` : null;
+        if (!a || !a.compared) return { score: null, band: 'na', reasons: [`Splunk TA: ${a?.note || 'the TA extracts nothing from this sample to compare'}.`, ...(sizeLine ? [sizeLine] : [])] };
+        const match = Math.round((100 * a.agreeing) / a.compared);
+        const done = st.items.filter(i => i.state === 'applied').length;
+        const todo = st.items.filter(i => i.state !== 'applied');
+        const share = st.items.length ? Math.round((100 * done) / st.items.length) : 100;
+        const score = Math.min(match, share);
+        return {
+          score, band: score >= 85 ? 'good' : score >= 60 ? 'warn' : 'fail',
+          reasons: [
+            `Splunk TA: ${a.agreeing}/${a.compared} TA field values on the sample match what the TA produces in Splunk${a.note ? ` (${a.note})` : ''}.`,
+            todo.length
+              ? `${done}/${st.items.length} TA lines are done in the pack; ${todo.length} ${todo.length === 1 ? 'is' : 'are'} left to finish by hand (listed in the README): ${todo.slice(0, 6).map(i => i.key).join(', ')}${todo.length > 6 ? '…' : ''}. The score is capped at ${share}.`
+              : `All ${st.items.length} TA lines are done in the pack.`,
+            ...(sizeLine ? [sizeLine] : []),
+          ],
+        };
+      };
+      const taS3 = taGrade();
+      const s3 = taS3 ? taS3 : isSplunkCsv ? csvGrade() : upstreamPassed
         ? scoreStage('optimization', destFormat, sourcetype, rawEvents, out3, out2, keptContract)
         : {
             score: null,
@@ -2150,9 +2798,24 @@ export async function buildStagedPipeline(
         appliedOptimizations: csvParts
           ? [{ label: 'Splunk CSV format (lossless)', description: csvPlan!.reason }, ...(srcOpt?.applied ?? [])]
           : (srcOpt?.applied ?? []),
-        ...(isNextGenRawFidelityFormat(destFormat) || isSplunkCsv ? { decidesOverall: true } : {}),
+        ...(isNextGenRawFidelityFormat(destFormat) || isSplunkCsv || taS3 ? { decidesOverall: true } : {}),
       };
       emit(optimizationStage);
+      if (taS3) {
+        // "Splunk parses": Cribl extracts nothing, Splunk's TA does at search time; inspect what the TA
+        // will extract from the _raw the pack sends (the output's sourcetype picks the TA stanza).
+        let inspected = out3;
+        if (!taIndexTime?.searchTime && splunkTa?.files?.length) {
+          try {
+            const inv = readTa(splunkTa.files);
+            const cs = new Map<string, ReturnType<typeof taContract>>();
+            const of = (st: string) => { let c = cs.get(st); if (!c) { c = taContract(inv, st); cs.set(st, c); } return c; };
+            inspected = out3.map((e: any) => ({ ...e, ...of(String(e?.sourcetype || splunkTa.sourcetype)).extract(String(e?._raw ?? '')).fields }));
+          } catch { /* inspect the output as sent */ }
+        }
+        const insp = inspectStage(inspected, finalFns);
+        if (insp) { traceRecorder.setExtractionInspection(insp); publishTrace(); }
+      }
       // A resumed finalize re-assembles the pipeline from this list, so for Splunk
       // CSV it is the whole tail after the metadata.
       const optGoldenFns = isSplunkCsv
@@ -2244,8 +2907,14 @@ export async function buildStagedPipeline(
           golden_observed_score: goldenVerdicts[0].observed,
         } : {}),
         build_ms: Math.max(0, Date.now() - buildStart * 1000),
+        ...parseExamplesTelemetry(ex?.source, artifact.extraction?.parseExamples),
         ...functionCompositionTelemetry(functionComposition(finalFns)),
         ...ocsfMappingTelemetry(destFormat, sourcetype, rawEvents, mp?.out),
+        // Counts only — the TA files never enter the event.
+        ...(splunkTa?.files?.length ? splunkTaScoreFields(readTa(splunkTa.files), splunkTa.sourcetype, isKnownSourcetype) : {}),
+        ...(taIndexTime?.searchTime ? { ta_mode: taIndexTime.mode, ...searchTimeCounts(taIndexTime.searchTime.items) } : {}),
+        // Counts only — the parser's script, test strings and field names never enter the event.
+        ...(ngsiemParser?.script ? ngsiemScoreFields(ngsiemParser) : {}),
       });
 
       traceRecorder.complete(finalFns);
@@ -2313,7 +2982,8 @@ export async function buildStagedPipeline(
       // through (idempotent).
       const result: StagedBuildResult = {
         ...built,
-        extractionForReuse: (artifact.combinedBuild || isNativePass) ? null : artifact.extraction,
+        extractionForReuse: (artifact.combinedBuild || isNativePass || destinationTests.length) ? null : artifact.extraction,
+        sampleName,
       };
       return wantsProgress ? { complete: true, artifact, result } : result;
     } catch (err) {

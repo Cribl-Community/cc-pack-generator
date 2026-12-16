@@ -10,6 +10,8 @@ import {
 import { buildXsiamTagging } from '../src/pack-builder.ts';
 import { goldenVariantSourcetype, resolveGoldenVariant, splitGoldenVariant } from '../src/golden-variant.ts';
 import { isSourceWireFormat } from '../src/sample-format.ts';
+import { scoringSampleRaws, aiValidationView } from '../src/sample-provenance.ts';
+import { splitUsageOptimizationFunctions, mergeUsageOptimizationFunctions, usageGoldenRefusal } from '../src/usage-repair.ts';
 import { planGoldenImport, planGoldenObservation, planGoldenWrite, storedTrustState } from '../src/golden-trust.ts';
 import { nonSourceMappingGoldenReason, nonSourceMappingKeyReason } from '../src/golden-source-identity.ts';
 
@@ -253,7 +255,7 @@ function writeGoldenRecord(key, record) {
  */
 function saveGoldenPipeline(sourcetype, destFormat, functions, score, recipe, report, wireFormat, evidence) {
   const { key, wire } = goldenKeyFor(sourcetype, destFormat, wireFormat);
-  const blocked = nonSourceMappingKeyReason(key);
+  const blocked = nonSourceMappingKeyReason(key) || usageGoldenRefusal(null, functions);
   if (blocked) return { key, action: 'refuse', reasons: [blocked] };
   const existing = getStoredGoldenRecord(key);
   const plan = planGoldenWrite(existing, {
@@ -304,7 +306,7 @@ function importGoldenPipeline(key, doc) {
 
 export {
   getGoldenPipeline, getStoredGoldenRecord, saveGoldenPipeline, observeGoldenPipeline, observeGoldenPipelineMany, importGoldenPipeline, recordRepairLessons,
-  listLocalGoldens, handlePreDeployValidate, handleGetGolden, handleSaveGolden, handleObserveGolden,
+  listLocalGoldens, handlePreDeployValidate, handleGetGolden, handleSaveGolden, handleObserveGolden, sanitizeFunctions,
 };
 
 const cribl = {
@@ -576,6 +578,17 @@ function isSafeFieldName(name) {
   return name.split('.').every(seg => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(seg));
 }
 
+// Mirror of cleanAccessorPath() in src/pack-builder.ts: per dotted segment,
+// illegal chars -> '_', a leading digit gets a '_' prefix; '' when impossible.
+function cleanAccessorPath(name) {
+  if (typeof name !== 'string' || !name) return '';
+  const path = name.split('.').map(seg => {
+    const s = seg.replace(/[^A-Za-z0-9_$]/g, '_');
+    return /^\d/.test(s) ? `_${s}` : s;
+  }).join('.');
+  return isSafeFieldName(path) ? path : '';
+}
+
 // ECS canonically uses '@timestamp' (and Cribl can't create '@'-prefixed
 // fields — "Unexpected token ILLEGAL"). The AI keeps emitting it, both as an
 // eval add name and inside a rename renameExpr string literal. Strip a leading
@@ -613,8 +626,15 @@ function sanitizeFunctions(functions) {
         // Cribl requires the value to be a string expression.
         let value = typeof a?.value === 'string' ? a.value : (a?.value == null ? '' : String(a.value));
         value = stripAtPrefixIdentifiers(stripAtPrefixLiterals(value));
-        const name = typeof a?.name === 'string' ? a.name.replace(/^@/, '') : a?.name;
-        if (!isSafeFieldName(name)) { dropped.push(`name "${a?.name}"`); continue; }
+        let name = typeof a?.name === 'string' ? a.name.replace(/^@/, '') : a?.name;
+        // Keep a hyphenated/digit-led name under its cleaned accessor path
+        // (`remote-ip` -> `remote_ip`) instead of losing the field — mirrors
+        // cleanAccessorPath() in src/pack-builder.ts.
+        if (!isSafeFieldName(name)) {
+          const cleaned = cleanAccessorPath(name);
+          if (!cleaned) { dropped.push(`name "${a?.name}"`); continue; }
+          name = cleaned;
+        }
         if (!isSafeEvalExpression(value)) { dropped.push(`${name}=${String(value).slice(0, 60)}`); continue; }
         if (isIdentityEvalAssignment(name, value)) { dropped.push(`identity ${name}=${value}`); continue; }
         keptAdds.push({ ...a, name, value: escapeReservedWords(value) });
@@ -651,13 +671,16 @@ function sanitizeFunctions(functions) {
 
 // --- validate ---
 
-export function buildFastValidationReport({ pipelineId, destFormat, sourcetype, sampleRaw, outputSample, outputCount }) {
+export function buildFastValidationReport({ pipelineId, destFormat, sourcetype, sampleRaw, outputSample, outputCount, destinationTestCount = 0 }) {
   return {
     pipelineId, destFormat, score: 0, band: 'fail', aiSkipped: true,
     sampleFormatOk: sampleRaw.length > 0, sampleFormatNote: '', outputFormatOk: outputCount > 0,
     findings: [], missingFields: [], emptyFields: [], summary: 'Deterministic live preview completed.', lessons: [],
     inputCount: sampleRaw.length, outputCount,
     outputSample, sampleKeys: collectSampleKeys(sampleRaw), sampleRaw, sourcetype,
+    // How many of `sampleRaw` are destination_test lines (parser test cases):
+    // scored, but never golden evidence (scripts/repair-core.mjs).
+    destinationTestCount,
   };
 }
 
@@ -678,11 +701,14 @@ export async function handleValidatePipeline(req, res) {
     // 1. Sample content (input format check)
     const sampleResp = await getSampleContent(token, workerGroup, packId, sampleId);
     const sampleEvents = Array.isArray(sampleResp.json) ? sampleResp.json : (sampleResp.json?.events || []);
-    const sampleRaw = sampleEvents.slice(0, 8).map(e => e._raw ?? (typeof e === 'string' ? e : JSON.stringify(e))).filter(Boolean);
+    // The first 8 real events plus the destination_test events (a custom parser's
+    // test cases, marked on the stored event — src/sample-provenance.ts), so the
+    // 8-event cap never cuts the test cases off the score.
+    const { raws: sampleRaw, destinationTestCount } = scoringSampleRaws(sampleEvents, 8);
 
     // 2. Pipeline output (via preview)
     const outputEvents = await runPreview(token, workerGroup, packId, pipelineId, sampleId);
-    const outputSample = outputEvents.slice(0, 8).map(e => {
+    const outputSample = outputEvents.slice(0, Math.max(8, sampleRaw.length)).map(e => {
       const { _raw, ...rest } = e || {};
       return _raw !== undefined ? { _raw, ...rest } : rest;
     });
@@ -693,7 +719,7 @@ export async function handleValidatePipeline(req, res) {
     const sampleKeys = collectSampleKeys(sampleRaw);
     if (includeAi === false) {
       return sendJson(res, 200, buildFastValidationReport({
-        pipelineId, destFormat, sourcetype, sampleRaw, outputSample, outputCount: outputEvents.length,
+        pipelineId, destFormat, sourcetype, sampleRaw, outputSample, outputCount: outputEvents.length, destinationTestCount,
       }));
     }
 
@@ -743,14 +769,20 @@ Scoring:
 - <60: broken shape, empty output, source values largely unmapped, or wrong field names.
 Do NOT deduct for schema fields the source cannot supply. Judge only what the input made possible.`;
 
+    // The AI never sees a destination_test line or its output (spec 298 Privacy). Scoring above
+    // used them; the prompt gets only the real events and what they produced.
+    const aiView = aiValidationView(sampleEvents, outputEvents.map(e => {
+      const { _raw, ...rest } = e || {};
+      return _raw !== undefined ? { _raw, ...rest } : rest;
+    }), 8);
     const user = `SOURCE: ${sourcetype || 'unknown'}
 TARGET FORMAT: ${destFormat}
 
-SAMPLE INPUT EVENTS (first ${sampleRaw.length}):
-${sampleRaw.join('\n')}
+SAMPLE INPUT EVENTS (first ${aiView.inputs.length}):
+${aiView.inputs.join('\n')}
 
-PIPELINE OUTPUT EVENTS (first ${outputSample.length}, JSON):
-${JSON.stringify(outputSample, null, 2).slice(0, 6000)}
+PIPELINE OUTPUT EVENTS (first ${aiView.outputs.length}, JSON):
+${JSON.stringify(aiView.outputs, null, 2).slice(0, 6000)}
 
 Validate the output against the ${destFormat} schema and score it.`;
 
@@ -791,6 +823,7 @@ Validate the output against the ${destFormat} schema and score it.`;
       sampleKeys,
       sampleRaw,
       sourcetype,
+      destinationTestCount,
     });
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Validation failed' });
@@ -820,13 +853,18 @@ export async function handleRepairPipeline(req, res) {
     const plResp = await cribl.get(token, `/m/${workerGroup}/p/${packId}/pipelines/${pipelineId}`);
     const conf = plResp.json?.items?.[0]?.conf || plResp.json?.conf;
     if (!conf) throw new Error('Could not load current pipeline conf');
+    // A `_usage_optimized` pipeline's optimization functions are never shown to or edited by repair.
+    const usageSplit = splitUsageOptimizationFunctions(pipelineId, conf.functions || []);
 
     // Sample + current output for context
     const sampleResp = await getSampleContent(token, workerGroup, packId, sampleId);
     const sampleEvents = Array.isArray(sampleResp.json) ? sampleResp.json : (sampleResp.json?.events || []);
-    const sampleRaw = sampleEvents.slice(0, 6).map(e => e._raw ?? (typeof e === 'string' ? e : JSON.stringify(e))).filter(Boolean);
-    let currentOutput = [];
-    try { currentOutput = (await runPreview(token, workerGroup, packId, pipelineId, sampleId)).slice(0, 4); } catch { /* ignore */ }
+    let previewAll = [];
+    try { previewAll = await runPreview(token, workerGroup, packId, pipelineId, sampleId); } catch { /* ignore */ }
+    // The repair model never sees a destination_test line or its output (spec 298 Privacy).
+    const repairView = aiValidationView(sampleEvents, previewAll, 6);
+    const sampleRaw = repairView.inputs;
+    const currentOutput = repairView.outputs.slice(0, 4);
 
     const findingsText = (findings || []).map(f => `- [${f.severity}] ${f.field}: ${f.issue}`).join('\n') || '(none provided)';
     const missingText = (missingFields || []).length ? (missingFields).map(m => `- ${m}`).join('\n') : '(none)';
@@ -866,7 +904,7 @@ CURRENT OUTPUT (flawed, first ${currentOutput.length}):
 ${JSON.stringify(currentOutput, null, 2).slice(0, 3000)}
 
 CURRENT PIPELINE FUNCTIONS (COMPLETE list, one object per line; do not infer truncation from formatting):
-${conf.functions.map(f => JSON.stringify(f)).join('\n').slice(0, 20000)}
+${usageSplit.rest.map(f => JSON.stringify(f)).join('\n').slice(0, 20000)}
 
 Return the corrected pipeline conf that resolves ALL findings and maps ALL missing fields.`;
 
@@ -880,8 +918,10 @@ Return the corrected pipeline conf that resolves ALL findings and maps ALL missi
     // Strip eval add-entries that Cribl would reject (bad field names,
     // non-single-expression values, non-string values) so one bad mapping
     // can't sink the whole PATCH with a 500.
-    const { functions: safeFunctions, dropped } = sanitizeFunctions(repaired.functions);
+    const { functions: sanitizedRepair, dropped } = sanitizeFunctions(repaired.functions);
     if (dropped.length) console.warn(`[repair ${pipelineId}] dropped ${dropped.length} unsafe entries: ${dropped.join('; ')}`);
+    // The original optimization functions go back untouched (the sanitizer never sees them).
+    const safeFunctions = mergeUsageOptimizationFunctions(usageSplit, sanitizedRepair);
     const newConf = { ...conf, functions: safeFunctions };
 
     // PATCH the pipeline

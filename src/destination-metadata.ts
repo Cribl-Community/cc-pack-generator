@@ -70,7 +70,7 @@ export const SPLUNK_HOST_EXPR = 'host || (device||{}).hostname || dvc_host || dv
 export function destinationMetadataFamily(destKey?: string | null): DestinationMetadataFamily | null {
   const key = String(destKey || '');
   const family = key.split('#')[0];
-  if (family === 'cim' || family === 'splunk' || key === 'splunk_raw' || key === 'splunk_csv' || key === 'splunk_json') return 'splunk';
+  if (family === 'cim' || family === 'splunk' || key === 'splunk_raw' || key === 'splunk_ta' || key === 'splunk_csv' || key === 'splunk_json') return 'splunk';
   if (key === 'elastic_raw' || key === 'elasticsearch') return 'elastic';
   if (key === 'chronicle_raw' || key === 'chronicle#raw') return 'secops';
   return null;
@@ -84,6 +84,8 @@ export function requiredDestinationMetadata(destKey?: string | null): readonly s
 }
 
 export interface DestinationMetadataContext {
+  /** Splunk: an eval expression for `source` (spec 104, the Windows channel). Wins over `source`. */
+  sourceExpr?: string;
   /** Splunk sourcetype literal (e.g. `XmlWinEventLog`, `cisco:asa`, `ocsf`). */
   sourcetype: string;
   /** Splunk source literal; default: keep an incoming `source`, else the sourcetype. */
@@ -102,6 +104,8 @@ export interface DestinationMetadataContext {
   elastic?: { dataId: string; inputType?: string } | null;
   /** Google SecOps: the caller-resolved label (secopsLogTypeStamp). Absent/null = stamp nothing. */
   secops?: { logType: string } | null;
+  /** Splunk: a fixed `index` (splunk_ta, when the TA's eventtypes name exactly one). Absent = leave index alone. */
+  index?: string;
 }
 
 function quote(value: string): string {
@@ -122,8 +126,10 @@ export function buildDestinationMetadataFunctions(destKey: string | null | undef
   const source = ctx.source ? quote(ctx.source) : 'sourcetype';
   const add = [
     { name: 'sourcetype', value: ctx.force ? st : `sourcetype || ${st}` },
-    { name: 'source', value: ctx.force && ctx.source ? source : `source || ${source}` },
+    // sourceExpr (spec 104): a per-event expression (Windows channel) wins over a literal source.
+    { name: 'source', value: ctx.sourceExpr ? ctx.sourceExpr : ctx.force && ctx.source ? source : `source || ${source}` },
     { name: 'host', value: SPLUNK_HOST_EXPR },
+    ...(ctx.index && /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(ctx.index) ? [{ name: 'index', value: quote(ctx.index) }] : []),
   ];
   return [{
     id: 'eval',

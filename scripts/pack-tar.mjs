@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-export async function createPackTar({ pipelineId = 'transform', sampleId, packageJson, routeYml, pipelineYml, samplesYml, sampleData, readme, datagenConf, datagenData, datagenFileName, breakerYml }) {
+export async function createPackTar({ pipelineId = 'transform', sampleId, packageJson, routeYml, pipelineYml, samplesYml, sampleData, readme, datagenConf, datagenData, datagenFileName, breakerYml, extraFiles }) {
   const tmpDir = join(__dirname, '..', `.tmp-pack-${randomBytes(4).toString('hex')}`);
 
   try {
@@ -39,10 +39,26 @@ export async function createPackTar({ pipelineId = 'transform', sampleId, packag
       await writeFile(join(tmpDir, 'default', 'breakers.yml'), breakerYml);
     }
 
+    // Extra files: destination-format data (TA files) and extra pipeline confs
+    // (the `<base>_usage_optimized` pipeline). Only `data/` files need the
+    // `data` dir added to the tar args — `default` is always archived.
+    let hasExtraData = false;
+    for (const f of extraFiles || []) {
+      if (!f || typeof f.path !== 'string' || f.path.split('/').includes('..')) continue;
+      // TA files + the lookup CSVs its translated LOOKUPs read (spec 301), and
+      // a second pipeline's conf (`<base>_usage_optimized`, spec 299).
+      const isData = /^data\/(destination-formats|lookups)\//.test(f.path);
+      const isPipeline = /^default\/pipelines\/[A-Za-z0-9_.-]+\/conf\.yml$/.test(f.path);
+      if (!isData && !isPipeline) continue;
+      await mkdir(dirname(join(tmpDir, f.path)), { recursive: true });
+      await writeFile(join(tmpDir, f.path), f.text);
+      if (isData) hasExtraData = true;
+    }
+
     const buffer = await new Promise((resolve, reject) => {
       const chunks = [];
       const tarArgs = ['--format=ustar', '-czf', '-', 'package.json', 'default'];
-      if (samplesYml && sampleData && sampleData.length > 0) tarArgs.push('data');
+      if ((samplesYml && sampleData && sampleData.length > 0) || hasExtraData) tarArgs.push('data');
       if (readme) tarArgs.push('README.md');
       const child = spawn('tar', tarArgs, {
         cwd: tmpDir,

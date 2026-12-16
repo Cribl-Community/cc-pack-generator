@@ -9,7 +9,7 @@ import {
   stat,
   access,
 } from 'node:fs/promises';
-import { join, dirname, relative, extname, basename, isAbsolute, resolve as resolvePath } from 'node:path';
+import { join, dirname, relative, basename, isAbsolute, resolve as resolvePath } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -295,6 +295,9 @@ export async function bundleBackendFunctions(manifestPath, rootDir, buildDir) {
       // Whitespace only — names and syntax are kept. Unminified, run-batch-step
       // reached 4.99 MB of the 5 MB cap (2026-10-09); this leaves ~1.4 MB.
       minifyWhitespace: true,
+      // Syntax minification (dead branches, constant folding) keeps names; it
+      // buys back the headroom the TA scoring wiring consumed.
+      minifySyntax: true,
       logLevel: 'warning',
     });
     // Verify the documented handler contract before shipping — a bundle that
@@ -502,10 +505,34 @@ export async function prepareGitPackLayout() {
  *   pruneAssets?: boolean,   // strip every dist/ asset the entry HTML does not reach (sanitizer)
  *   readmePath?: string | null,  // README.md shipped at pack root (Marketplace renders it)
  *   licensePath?: string | null, // LICENSE shipped at pack root
- *   logoPath?: string | null,    // app logo shipped at pack root (logo.<ext>)
+ *   logoPath?: string | null,    // App logo PNG, packed at default/logo.png (omitted → branding/workbench-logo.png when present; null → none)
  * }} [opts]
  * @returns {Promise<{ closePromise: Promise<void>; stdout: import('node:stream').Readable }>}
  */
+/** The Leader's App logo limits (@cribl/apps 1.4.0 lib/package/pkgutil.js, from AppLogo.ts). */
+export const MAX_LOGO_BYTES = 2 * 1024 * 1024;
+export const MAX_LOGO_DIMENSION = 350;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Check an App logo the way the Leader checks it on install: a regular file of at most
+ * MAX_LOGO_BYTES, a PNG signature, an IHDR first chunk, and a width and height of 1..350.
+ * Reads only the header; the image is never decoded. Throws a message naming the limit.
+ */
+export async function assertValidLogo(logoPath) {
+  const info = await stat(logoPath).catch(() => null);
+  if (!info || !info.isFile()) throw new Error(`App logo ${logoPath} is not a file.`);
+  if (info.size > MAX_LOGO_BYTES) throw new Error(`App logo is ${info.size} bytes, over the ${MAX_LOGO_BYTES}-byte (2 MiB) limit.`);
+  const head = (await readFile(logoPath)).subarray(0, 33);
+  if (head.length < 33) throw new Error(`App logo is ${head.length} bytes, too short for a PNG header.`);
+  if (!head.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error('App logo is not a PNG file: the Leader accepts PNG only.');
+  if (head.readUInt32BE(8) !== 13 || head.toString('latin1', 12, 16) !== 'IHDR') throw new Error('App logo has a malformed PNG header: its first chunk must be a 13-byte IHDR.');
+  const w = head.readUInt32BE(16);
+  const h = head.readUInt32BE(20);
+  if (!w || !h) throw new Error(`App logo is ${w}x${h} pixels; width and height must be at least 1.`);
+  if (w > MAX_LOGO_DIMENSION || h > MAX_LOGO_DIMENSION) throw new Error(`App logo is ${w}x${h} pixels, over the ${MAX_LOGO_DIMENSION}x${MAX_LOGO_DIMENSION} limit.`);
+}
+
 export async function createAppPack(opts = false) {
   const {
     dev = false,
@@ -517,7 +544,7 @@ export async function createAppPack(opts = false) {
     pruneAssets = false,
     readmePath = null,
     licensePath = null,
-    logoPath = null,
+    logoPath: logoOverride,
   } = typeof opts === 'boolean' ? { dev: opts } : (opts || {});
 
   const rootDir = join(__dirname, '..');
@@ -537,6 +564,13 @@ export async function createAppPack(opts = false) {
   const backendPath = backendOverride === undefined
     ? join(rootDir, 'config', 'backend.yml')
     : backendOverride;
+
+  // App logo: `undefined` → the 360 Workbench logo when the repo has one; explicit `null` → none.
+  // Checked before anything is written, as @cribl/apps 1.4.0 does, so a logo the Leader would
+  // refuse fails the pack instead of the install.
+  const defaultLogo = join(rootDir, 'branding', 'workbench-logo.png');
+  const logoPath = logoOverride === undefined ? ((await pathExists(defaultLogo)) ? defaultLogo : null) : logoOverride;
+  if (logoPath) await assertValidLogo(logoPath);
 
   if (await pathExists(buildDir)) {
     await rm(buildDir, { recursive: true });
@@ -605,9 +639,10 @@ export async function createAppPack(opts = false) {
   if (licensePath && (await pathExists(licensePath))) {
     await cp(licensePath, join(buildDir, 'LICENSE'));
   }
-  if (logoPath && (await pathExists(logoPath))) {
-    const ext = extname(logoPath).toLowerCase() || '.png';
-    await cp(logoPath, join(buildDir, `logo${ext}`));
+  // `default/logo.png` is the only archive path the Leader takes an App logo from (@cribl/apps 1.4.0);
+  // it installs it as default/<appId>/logo.png. `dereference`: the Leader refuses symlinks.
+  if (logoPath) {
+    await cp(logoPath, join(buildDir, 'default', 'logo.png'), { dereference: true });
   }
 
   const packageInfo = Object.fromEntries(

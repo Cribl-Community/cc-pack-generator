@@ -26,6 +26,8 @@ export interface DemoSeed {
   sources: string[];
   destFormats: string[];
   lake: { datasetId: string; retentionPeriodInDays: number; dashboard?: boolean } | null;
+  /** Metadata only, keyed by sourcetype; the events live in the board store. */
+  ownSamples?: Record<string, { sourceMode: 'paste' | 'upload' | 'existing' | 'live-capture'; sanitised: boolean; label: string; eventCount: number }>;
 }
 
 export function demoSeedFromPlan(
@@ -41,6 +43,30 @@ export function demoSeedFromPlan(
     destFormats: [...plan.formats],
     lake: plan.lake ? { datasetId: plan.lake.datasetId, retentionPeriodInDays: plan.lake.retentionPeriodInDays, ...(plan.lake.dashboard ? { dashboard: true } : {}) } : null,
   };
+}
+
+export type OwnSampleSeedMeta = NonNullable<DemoSeed['ownSamples']>[string];
+
+/**
+ * The seed with the board's own-sample METADATA for the plan's sources (never events —
+ * those stay in the board store). Only sources in the seed are kept; no own sample = no
+ * `ownSamples` key at all.
+ */
+export function withOwnSamples(seed: DemoSeed, own: Record<string, Partial<OwnSampleSeedMeta> & Record<string, unknown>> | null | undefined): DemoSeed {
+  const out: Record<string, OwnSampleSeedMeta> = {};
+  for (const st of seed.sources) {
+    const m = own?.[st];
+    if (!m) continue;
+    out[st] = {
+      sourceMode: (m.sourceMode ?? 'paste') as OwnSampleSeedMeta['sourceMode'],
+      sanitised: m.sanitised === true,
+      label: typeof m.label === 'string' ? m.label : '',
+      eventCount: typeof m.eventCount === 'number' ? m.eventCount : 0,
+    };
+  }
+  const { ownSamples: _drop, ...rest } = seed;
+  void _drop;
+  return Object.keys(out).length ? { ...rest, ownSamples: out } : rest;
 }
 
 /** The other boards' demos still on this group, newest first — information, not a conflict (R16). */

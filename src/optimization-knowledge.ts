@@ -139,6 +139,7 @@ const DESTINATIONS: Record<string, DestinationProfile> = {
       cim: 'CIM card: the pack emits CIM field names into _raw JSON; the CIM data models find them by name.',
       splunk_raw: 'Raw card: nothing inside _raw changes; only whole-event reduction. For a key=value source the Splunk CSV card is the lossless alternative.',
       splunk_csv: 'CSV card: a key=value event is sent as one CSV row (known keys as columns, every other pair in a trailing `extended` key=value column), lossless; Splunk reads it with the search-head app in the pack README. Field names stay the vendor\'s, so the TA\'s aliases still apply. Map nothing; drops ship disabled.',
+      splunk_ta: 'Splunk TA card: the event is sent as received and the customer\'s own TA parses it in Splunk; change nothing inside _raw.',
       splunk_json: 'JSON card: every extracted field as JSON with canonical names; KV_MODE=json at search time.',
     },
   },
@@ -215,10 +216,10 @@ const DESTINATIONS: Record<string, DestinationProfile> = {
 // The app's destination format keys → destination family.
 const FAMILY_OF: Record<string, string> = {
   xsiam: 'xsiam',
-  nextgen: 'crowdstrike_ngsiem', crowdstrike_ngsiem: 'crowdstrike_ngsiem', crowdstrike: 'crowdstrike_ngsiem',
+  nextgen: 'crowdstrike_ngsiem', nextgen_parser: 'crowdstrike_ngsiem', crowdstrike_ngsiem: 'crowdstrike_ngsiem', crowdstrike: 'crowdstrike_ngsiem',
   chronicle: 'secops', chronicle_raw: 'secops', secops: 'secops', udm: 'secops',
   sentinel: 'sentinel', asim: 'sentinel', commonsecuritylog: 'sentinel',
-  cim: 'splunk', splunk: 'splunk', splunk_raw: 'splunk', splunk_csv: 'splunk', splunk_json: 'splunk',
+  cim: 'splunk', splunk: 'splunk', splunk_raw: 'splunk', splunk_csv: 'splunk', splunk_json: 'splunk', splunk_ta: 'splunk',
   ecs: 'elastic', elastic: 'elastic', elastic_raw: 'elastic', elastic_json: 'elastic', elasticsearch: 'elastic',
   cef: 'cef_siem', arcsight: 'cef_siem',
   leef: 'qradar', qradar: 'qradar',
@@ -239,7 +240,7 @@ export function destinationProfile(destFormat: string): DestinationProfile | nul
 export function destinationParsesRaw(destFormat: string): boolean {
   const full = String(destFormat || '').toLowerCase();
   const base = full.split('#')[0];
-  if (/(^|_)raw$|^passthrough$|^xsiam$|^crowdstrike_ngsiem$|^nextgen$|^splunk$|^elasticsearch$/.test(base)) return true;
+  if (/(^|_)raw$|^passthrough$|^xsiam$|^crowdstrike_ngsiem$|^nextgen$|^nextgen_parser$|^splunk$|^splunk_ta$|^elasticsearch$/.test(base)) return true;
   if (full.endsWith('#raw')) return true; // a raw sub-schema of a mapped family (chronicle#raw)
   return destinationProfile(destFormat)?.parsing === 'parses-raw';
 }

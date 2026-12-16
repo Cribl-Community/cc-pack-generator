@@ -1,4 +1,5 @@
 import { CRIBL_ORG, getToken } from './cribl-auth.mjs';
+import { taEntriesFromPackArchive } from '../src/splunk-ta-intake.ts';
 
 export async function handleListGroups(req, res) {
   try {
@@ -102,6 +103,36 @@ export async function handleListPackPipelines(req, res) {
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ error: err.message || 'Failed to list pipelines' }));
+  }
+}
+
+/**
+ * Rebuild / upgrade: the Splunk TA a deployed pack keeps under
+ * data/destination-formats/splunk-ta/<app-id>/, read from the pack export. Answers
+ * `{ entries }` (only the TA files, never the rest of the pack); `entries: []` = no TA.
+ */
+export async function handleGetPackTa(req, res, deps = {}) {
+  const url = new URL(req.url, 'http://localhost');
+  const group = url.searchParams.get('group');
+  const pack = url.searchParams.get('pack');
+  const send = (code, body) => {
+    res.statusCode = code;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(body));
+  };
+  if (!group || !pack) { send(400, { error: 'Missing ?group= and ?pack=' }); return; }
+  try {
+    const doFetch = deps.fetch || fetch;
+    const token = deps.token ?? await getToken();
+    const org = deps.org ?? CRIBL_ORG;
+    const resp = await doFetch(`${org}/api/v1/m/${encodeURIComponent(group)}/packs/${encodeURIComponent(pack.toLowerCase())}/export?mode=merge`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) { send(resp.status === 404 ? 404 : 502, { error: `Pack export answered ${resp.status}` }); return; }
+    const entries = await taEntriesFromPackArchive(new Uint8Array(await resp.arrayBuffer()));
+    send(200, { entries });
+  } catch (err) {
+    send(500, { error: err.message || 'Failed to read the pack TA' });
   }
 }
 

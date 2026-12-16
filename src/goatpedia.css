@@ -97,6 +97,11 @@
 .goatpedia .score small { display: block; font-size: 10px; font-weight: 600; opacity: .9; }
 .goatpedia .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; font-size: 13.5px; margin-top: 6px; }
 .goatpedia .kv b { color: var(--muted); font-weight: 600; }
+.goatpedia .gp-cve-sort { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 12px; }
+.goatpedia .gp-cve-sort button { font: inherit; font-size: 12.5px; font-weight: 600; padding: 4px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+.goatpedia .gp-cve-sort button:hover { border-color: var(--teal); color: var(--teal2); }
+.goatpedia .gp-cve-sort button[aria-pressed="true"] { background: var(--navy); border-color: var(--navy); color: #fff; }
+.goatpedia .gp-cve-year { color: var(--muted); font-size: 12.5px; font-weight: 600; margin-left: 6px; }
 .goatpedia .mitre { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
 .goatpedia .mitre a { font-family: ui-monospace, Menlo, monospace; }
 .goatpedia .refs { margin: 0; padding-left: 18px; line-height: 1.8; }
@@ -110,6 +115,21 @@
 .goatpedia .stub { background: #fffbeb; border: 1px dashed #f59e0b; border-radius: 14px; padding: 30px; text-align: center; }
 .goatpedia .btn { display: inline-block; background: var(--teal); color: #fff; border-radius: 8px; padding: 10px 18px; font-weight: 600; font-size: 14px; margin-top: 10px; border: 0; cursor: pointer; }
 .goatpedia .btn:hover { text-decoration: none; background: var(--teal2); }
+.goatpedia .btn:disabled { opacity: .55; cursor: not-allowed; }
+.goatpedia .btn.gp-secondary { background: #e2e8f0; color: var(--ink); }
+.goatpedia .grid > .empty { grid-column: 1 / -1; }
+.goatpedia .gp-draft { margin-top: 12px; text-align: left; color: var(--ink); }
+.goatpedia .gp-draft-note { color: var(--muted); font-size: 13.5px; margin-top: 8px; }
+.goatpedia .gp-draft-banner { background: #e0e7ff; color: #3730a3; border-radius: 8px; padding: 8px 12px; margin: 10px 0; font-size: 13.5px; }
+.goatpedia .gp-draft-banner ul { margin: 6px 0 0 18px; }
+.goatpedia .gp-draft-state { color: var(--muted); margin-top: 4px; }
+.goatpedia .gp-draft-form { display: grid; gap: 10px; max-width: 640px; margin: 0 auto; }
+.goatpedia .gp-draft-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+.goatpedia .gp-draft-form input, .goatpedia .gp-draft-form textarea { font: inherit; font-weight: 400; border: 1px solid #d5dbe3; border-radius: 8px; padding: 8px 10px; }
+.goatpedia .gp-draft-cands ul, .goatpedia .gp-draft-progress { list-style: none; padding: 0; margin: 8px 0; }
+.goatpedia .gp-cand { background: none; border: 0; padding: 0; color: var(--teal); font: inherit; font-weight: 700; cursor: pointer; }
+.goatpedia .gp-draft-progress li[data-state="ok"] b { color: #16a34a; }
+.goatpedia .gp-draft-progress li[data-state="dropped"] b { color: #b91c1c; }
 .goatpedia .page { max-width: 1180px; margin: 28px auto 60px; padding: 0 20px; }
 .goatpedia .page h1 { font-size: 26px; margin: 0 0 4px; }
 .goatpedia .page .sub { color: var(--muted); margin-bottom: 16px; }
@@ -175,3 +195,52 @@
 .goatpedia .sx-routes { margin-top: 4px; }
 .goatpedia .sx-routes code { font: 12px ui-monospace, Menlo, monospace; word-break: break-all; }
 .goatpedia .pct .measured { color: #166534; margin-top: 4px; }
+
+/* Request a device / Request a change: the Goatpedia site's popups (site/styles.css),
+   scoped here. Continue opens GitHub's pre-filled issue form (src/goatpedia-requests.ts). */
+.goatpedia .gp-head { display: flex; align-items: flex-start; gap: 16px; }
+.goatpedia .gp-head > div { flex: 1; min-width: 0; }
+.goatpedia .gp-req { font: inherit; font-size: 13.5px; font-weight: 600; color: var(--teal2); background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 7px 12px; cursor: pointer; white-space: nowrap; flex: none; }
+.goatpedia .gp-req:hover { background: #cffafe; }
+.goatpedia .tabs .gp-req { margin-left: auto; }
+.goatpedia .tabs .gp-req + .gp-build { margin-left: 8px; }
+.goatpedia .gp-req-or { margin: 16px 0 6px; font-size: 13px; }
+.goatpedia .req-modal { position: fixed; inset: 0; z-index: 50; background: rgba(15, 37, 56, .55); display: grid; place-items: center; padding: 20px; overflow: auto; }
+.goatpedia .req-card { position: relative; background: var(--card); border-radius: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, .3); padding: 24px 26px 20px; width: min(680px, 100%); max-height: calc(100vh - 40px); overflow: auto; text-align: left; color: var(--ink); }
+.goatpedia .req-card.cq-card { width: min(760px, 100%); }
+.goatpedia .req-card h2 { margin: 0 0 4px; font-size: 21px; }
+.goatpedia .rq-sub { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
+.goatpedia .rq-x { position: absolute; top: 12px; right: 14px; font-size: 24px; line-height: 1; border: 0; background: none; color: var(--muted); cursor: pointer; }
+.goatpedia .rq-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.goatpedia .rq-f { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.goatpedia .rq-f.wide { grid-column: 1 / -1; }
+.goatpedia .rq-f b { color: #b91c1c; }
+.goatpedia .rq-f input, .goatpedia .rq-f select, .goatpedia .rq-f textarea { font: inherit; font-size: 14px; font-weight: 400; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: #fff; color: var(--ink); resize: vertical; }
+.goatpedia .rq-f input:focus, .goatpedia .rq-f select:focus, .goatpedia .rq-f textarea:focus { outline: none; border-color: var(--teal); box-shadow: 0 0 0 3px #ccfbf1; }
+.goatpedia .rq-f .bad { border-color: #dc2626; }
+.goatpedia .rq-dup { margin-top: 12px; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px; padding: 8px 12px; font-size: 13.5px; }
+.goatpedia .rq-priv { margin-top: 12px; background: #fef2f2; border: 1px solid #fca5a5; color: #7f1d1d; border-radius: 8px; padding: 8px 12px; font-size: 13.5px; }
+.goatpedia .rq-priv ul { margin: 6px 0 0; padding-left: 18px; }
+.goatpedia .rq-priv code { font: 12px ui-monospace, Menlo, monospace; background: #fee2e2; border-radius: 4px; padding: 0 4px; }
+.goatpedia .rq-priv p { margin: 4px 0 0; }
+.goatpedia .rq-ok { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; font-size: 13.5px; color: var(--ink); }
+.goatpedia .rq-ok input { margin-top: 3px; accent-color: var(--teal); }
+.goatpedia .rq-note { margin: 14px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.goatpedia .rq-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.goatpedia .rq-actions button { font: inherit; font-size: 14px; font-weight: 600; border-radius: 8px; padding: 9px 16px; cursor: pointer; }
+.goatpedia .rq-cancel { border: 1px solid var(--line); background: #fff; color: var(--ink); }
+.goatpedia .rq-go { border: 0; background: var(--teal); color: #fff; }
+.goatpedia .rq-go:hover { background: var(--teal2); }
+.goatpedia .rq-go:disabled { background: #cbd5e1; cursor: not-allowed; }
+.goatpedia .rq-done p { margin: 0 0 8px; }
+.goatpedia .cq-parts { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 16px; max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fbfcfd; }
+.goatpedia .cq-g { display: flex; flex-direction: column; gap: 2px; }
+.goatpedia .cq-g > b { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-bottom: 2px; }
+.goatpedia .cq-p { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; cursor: pointer; line-height: 1.35; }
+.goatpedia .cq-p input { margin-top: 2px; accent-color: var(--teal); }
+.goatpedia .cq-blocks { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.goatpedia .cq-none { margin: 0; color: var(--muted); font-size: 13px; }
+.goatpedia .cq-b { border: 1px solid var(--line); border-left: 3px solid var(--teal); border-radius: 8px; padding: 10px 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.goatpedia .cq-b h4 { grid-column: 1 / -1; margin: 0; font-size: 14px; }
+.goatpedia .cq-src { margin-top: 12px; }
+@media (max-width: 640px) { .goatpedia .rq-grid, .goatpedia .cq-b { grid-template-columns: 1fr; } }

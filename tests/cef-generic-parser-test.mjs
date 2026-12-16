@@ -351,9 +351,12 @@ test('no STORED cef golden hardcodes a vendor — a stored mapping is replayed v
 });
 
 test('wizard detectSourcetype and both AI detectors answer CEF from its header before any model call', () => {
+  // The wizard's tiers live in the ONE shared detector (also the demo popup's).
   const app = read('src/App.tsx');
   const fn = app.slice(app.indexOf('const detectSourcetype = async'));
-  const body = fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype'));
+  assert.ok(fn.slice(0, fn.indexOf('\n  const handleSelectSourcetype')).includes('detectSourcetypeFromSample('), 'the wizard calls the shared detector');
+  const shared = read('src/sample-sourcetype-detect.ts');
+  const body = shared.slice(shared.indexOf('export async function detectSourcetypeFromSample'));
   const cefAt = body.indexOf('recognizeCefSource(events)');
   const localAt = body.indexOf('matchDatatypeParserBySample');
   const aiAt = body.indexOf('detectSourcetypeApi');

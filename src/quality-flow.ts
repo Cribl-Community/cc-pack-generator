@@ -1,5 +1,9 @@
 import type { QualitySettings } from './ai-client';
 import type { RepairQualityResult } from './api';
+import { readTa, splunkTaScoreFields, type TaFile, type TaScoreContext } from './splunk-ta';
+import { isKnownSourcetype } from './source-recognition';
+import { NGSIEM_PARSER_FORMAT, ngsiemScoreFields, type NgsiemParser } from './ngsiem-parser';
+import { usageRewriteFor, type UsageDecision } from './usage-pack';
 
 export interface DeployedPipelineRef {
   pipelineId: string;
@@ -8,6 +12,25 @@ export interface DeployedPipelineRef {
   packId: string;
   workerGroup: string;
   sampleName: string;
+  /**
+   * Spec 299: the build's verified usage decision. Set ONLY on the `<base>_usage_optimized`
+   * entry; `usageRewriteFor` ignores it for any other pipeline id anyway.
+   */
+  usageDecision?: UsageDecision | null;
+}
+
+/**
+ * The deployed-pipeline entry for the `_usage_optimized` pipeline a deploy wrote (spec 299), or
+ * null when the payload carried none. It is scored like any pipeline, with the verified decision.
+ */
+export function usageOptimizedDeployedRef(
+  base: DeployedPipelineRef,
+  fields: { usageOptimized?: { pipelineId?: string } },
+  decision: UsageDecision | null,
+): DeployedPipelineRef | null {
+  const id = fields.usageOptimized?.pipelineId;
+  if (!id || !decision) return null;
+  return { ...base, pipelineId: id, usageDecision: decision };
 }
 
 type RepairQualityArgs = Parameters<typeof import('./api').repairQuality>[0];
@@ -18,12 +41,61 @@ export interface QualityFlowContext {
   /** Where the deployed sample came from (wizard SourceMode / batch tier) — golden evidence needs it. */
   sampleTier?: string;
   sourceMode?: string;
+  /** The TA behind this pipeline (splunk_ta only). Forwarded to repairQuality; never to the score event. */
+  splunkTa?: import('./splunk-ta').TaScoreContext | null;
+  /** The NG-SIEM custom parser behind this pipeline (nextgen_parser only). Forwarded to repairQuality; only its counts reach the score event. */
+  ngsiemParser?: NgsiemParser | null;
   startTime: number;
   log: (message: string) => void;
   repairQuality: (args: RepairQualityArgs) => Promise<RepairQualityResult | null>;
   logScore: (event: PipelineScoreEvent) => void | Promise<void> | Promise<{ ok: boolean; reason?: string }>;
   loadSettings: () => Pick<QualitySettings, 'normalModel' | 'repairModel'>;
   nowSeconds?: () => number;
+}
+
+/**
+ * The `splunkTa` part of a quality context: the wizard's TA, only for a
+ * `splunk_ta` pipeline that has TA files. Anything else gets nothing, so the
+ * scorer says "TA cap not applied" rather than grading another pipeline
+ * against this TA.
+ */
+export function splunkTaScoreContext(
+  destFormat: string,
+  ta: { sourcetype: string; files?: TaFile[]; source?: string; sourceFromEvent?: boolean; indexTimeOff?: string[]; mode?: string } | null | undefined,
+): { splunkTa?: TaScoreContext } {
+  if (destFormat !== 'splunk_ta' || !ta?.files?.length) return {};
+  return { splunkTa: { sourcetype: ta.sourcetype, files: ta.files, ...(ta.sourceFromEvent ? { sourceFromEvent: true } : ta.source ? { source: ta.source } : {}), ...(ta.indexTimeOff?.length ? { indexTimeOff: ta.indexTimeOff } : {}), ...(ta.mode ? { mode: ta.mode } : {}) } };
+}
+
+/**
+ * The `ngsiemParser` part of a quality context: the wizard's parser, only for a
+ * `nextgen_parser` pipeline. Anything else gets nothing, so the scorer says
+ * "Parser cap not applied" rather than grading another pipeline against it.
+ */
+export function ngsiemParserScoreContext(
+  destFormat: string,
+  parser: NgsiemParser | null | undefined,
+): { ngsiemParser?: NgsiemParser } {
+  if (destFormat !== NGSIEM_PARSER_FORMAT || !parser?.script) return {};
+  return { ngsiemParser: parser };
+}
+
+/** The one log line that says what the NG-SIEM parser cap did (or why it did not run). Counts only. */
+export function ngsiemParserAuditLine(audit: unknown): string | null {
+  const a = audit as { compared?: number; agreeing?: number; errored?: number; events?: number; cap?: number | null; note?: string } | null | undefined;
+  if (!a || typeof a !== 'object') return null;
+  const counts = `${a.agreeing ?? 0}/${a.compared ?? 0} parser-extracted fields agree with the sample`;
+  const parts = [a.note, a.compared ? counts : null].filter(Boolean).join('; ');
+  return a.cap != null ? `NG-SIEM parser: ${parts} — score capped at ${a.cap}` : `NG-SIEM parser: ${parts}`;
+}
+
+/** The one log line that says what the TA cap did (or why it did not run). */
+export function splunkTaAuditLine(audit: unknown): string | null {
+  const a = audit as { compared?: number; agreeing?: number; cap?: number | null; note?: string } | null | undefined;
+  if (!a || typeof a !== 'object') return null;
+  if (a.note) return `Splunk TA: ${a.note}`;
+  const counts = `${a.agreeing ?? 0}/${a.compared ?? 0} TA-extracted fields agree with the sample`;
+  return a.cap != null ? `Splunk TA: ${counts} — score capped at ${a.cap}` : `Splunk TA: ${counts}`;
 }
 
 /**
@@ -80,7 +152,10 @@ export async function runPostDeployQuality(
 ): Promise<number | null> {
   const nowSeconds = context.nowSeconds || (() => Math.floor(Date.now() / 1000));
   context.log(`Scoring ${pipeline.pipelineId} via preview${context.golden ? ' (golden — verifying)' : ''}…`);
+  // Spec 299: non-null only for a `_usage_optimized` id with a verified decision.
+  const usageRewrite = usageRewriteFor(pipeline.pipelineId, pipeline.usageDecision);
   const result = await context.repairQuality({
+    ...(usageRewrite ? { usageRewrite, usageDecision: pipeline.usageDecision } : {}),
     workerGroup: pipeline.workerGroup,
     packId: pipeline.packId,
     pipelineId: pipeline.pipelineId,
@@ -90,6 +165,8 @@ export async function runPostDeployQuality(
     deferCommit: true,
     sampleTier: context.sampleTier,
     sourceMode: context.sourceMode,
+    ...(context.splunkTa ? { splunkTa: context.splunkTa } : {}),
+    ...(context.ngsiemParser ? { ngsiemParser: context.ngsiemParser } : {}),
     onProgress: message => context.log(`  ${message}`),
   });
 
@@ -187,6 +264,10 @@ export async function runPostDeployQuality(
     return null;
   }
 
+  const taLine = splunkTaAuditLine((result.report as { splunkTa?: unknown } | undefined)?.splunkTa);
+  if (taLine) context.log(`  ${taLine}`);
+  const ngLine = ngsiemParserAuditLine((result.report as { ngsiemParser?: unknown } | undefined)?.ngsiemParser);
+  if (ngLine) context.log(`  ${ngLine}`);
   const storedNote = result.stored ? `, stored ${result.storedValue}` : '';
   // The flow measured the pipeline AND failed. Both halves get reported: the
   // score is the configuration the pipeline was actually left at, and the
@@ -229,6 +310,11 @@ export async function runPostDeployQuality(
     stored_value: result.stored ? result.storedValue : null,
     start_time: context.startTime,
     end_time: nowSeconds(),
+    // Counts only — the TA files never enter the event.
+    ...(context.splunkTa?.files?.length
+      ? splunkTaScoreFields(readTa(context.splunkTa.files), context.splunkTa.sourcetype, isKnownSourcetype) : {}),
+    // Counts only — the parser's script, test strings and field names never enter the event.
+    ...(context.ngsiemParser?.script ? ngsiemScoreFields(context.ngsiemParser) : {}),
   });
   context.log(failed
     ? `⚠ ${pipeline.pipelineId} — ${result.error}. Left at deployment score ${deploymentScore}${storedNote}.`

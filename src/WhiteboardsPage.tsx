@@ -30,6 +30,8 @@ import type { ArchExportKind } from './architecture/export';
 import type { ArchDoc } from './architecture/model';
 import { boardHasIntake, boardIntake } from './architecture/from-board';
 import { fetchImageDataUrl, scaleLogo, searchLogos, siteIconCandidate, type LogoCandidate } from './whiteboard/logo-search';
+import { LITE } from './build-flavor';
+import { liteOffReason } from './wizard-steps';
 import './WhiteboardsPage.css';
 
 const UNDO_MS = 8000;
@@ -488,7 +490,8 @@ function LogoDialog({ prospect, hasLogo, lang, onPick, onClose }: {
       setState({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     }
   }, [lang]);
-  useEffect(() => { if (prospect.trim()) void search(prospect.trim()); }, [prospect, search]);
+  // Lite has no proxy to Wikidata or icon.horse: upload only, no search.
+  useEffect(() => { if (!LITE && prospect.trim()) void search(prospect.trim()); }, [prospect, search]);
   const fromSite = () => {
     const c = siteIconCandidate(site);
     if (!c) { setState({ kind: 'error', message: 'That is not a website address (for example acme.com)' }); return; }
@@ -517,9 +520,12 @@ function LogoDialog({ prospect, hasLogo, lang, onPick, onClose }: {
           <button type="button" className="wb-x" aria-label="Close" onClick={onClose}>×</button>
         </div>
         <p className="wb-modal-sub">Found by the company's name on Wikidata. Pick the right one: nothing to download.</p>
-        <form className="wb-logoq" onSubmit={(e) => { e.preventDefault(); void search(query); }}>
+        {LITE && <p className="pg-lite-note" role="note">🔒 {liteOffReason('logo')}</p>}
+        <form className={`wb-logoq${LITE ? ' pg-lite-off' : ''}`} title={liteOffReason('logo') ?? undefined} onSubmit={(e) => { e.preventDefault(); if (!LITE) void search(query); }}>
+          <fieldset className="pg-lite-fieldset" disabled={LITE}>
           <input type="search" value={query} placeholder="Company name" aria-label="Company name" autoFocus onChange={(e) => setQuery(e.target.value)} />
           <button type="submit" className="btn-primary" disabled={!query.trim() || state.kind === 'searching'}>Search</button>
+          </fieldset>
         </form>
         <div className="wb-logogrid" aria-live="polite">
           {state.kind === 'searching' && <p className="wb-loading">Searching…</p>}
@@ -537,9 +543,11 @@ function LogoDialog({ prospect, hasLogo, lang, onPick, onClose }: {
           ))}
         </div>
         <div className="wb-logomore">
-          <form className="wb-logoq" onSubmit={(e) => { e.preventDefault(); fromSite(); }}>
+          <form className={`wb-logoq${LITE ? ' pg-lite-off' : ''}`} title={liteOffReason('logo') ?? undefined} onSubmit={(e) => { e.preventDefault(); if (!LITE) fromSite(); }}>
+            <fieldset className="pg-lite-fieldset" disabled={LITE}>
             <input value={site} placeholder="Or their website, e.g. acme.com" aria-label="Website" onChange={(e) => setSite(e.target.value)} />
             <button type="submit" className="btn-secondary" disabled={!site.trim()}>Use its icon</button>
+            </fieldset>
           </form>
           <span className="wb-grow" />
           <button type="button" className="btn-secondary" onClick={() => fileRef.current?.click()}>Upload an image</button>

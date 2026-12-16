@@ -243,6 +243,9 @@
 .wbv-tier { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 2px 6px; white-space: nowrap; }
 .wbv-tier.ready { background: #f1f9ec; color: #3f9c14; }
 .wbv-tier.ai { background: var(--pg-amber-bg); color: var(--pg-amber-ink); }
+.wbv-tier.own { background: #eaf2fd; color: #1f5fbf; }
+.wbv-own { border: none; background: none; color: #1f5fbf; padding: 0 4px; font-size: 11px; font-weight: 600; cursor: pointer; text-decoration: underline; white-space: nowrap; }
+.wbv-own:hover { color: #133f80; }
 .wbv-fmt { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--pg-line2); border-radius: 8px; padding: 5px 10px; background: #fff; color: var(--pg-ink); font-weight: 500; }
 .wbv-fmt i { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-style: normal; font-size: 10.5px; font-weight: 700; color: #fff; }
 .wbv-add { border: 1px dashed var(--pg-teal-wire); background: none; color: var(--pg-teal-text); border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 12.5px; cursor: pointer; }

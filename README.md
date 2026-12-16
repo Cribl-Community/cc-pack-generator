@@ -1,6 +1,6 @@
 # 360 Workbench
 
-Your one-stop workbench for onboarding a new data source into Cribl, from first look to deployable pack. Look up any device or log source in Goatpedia, sanitize real samples so sensitive data stays private, then build a validated Cribl Stream Pack (parsing, field mapping to your SIEM's schema, a route and your sample), deployed to a worker group and scored on it.
+Formerly **Pack Generator**. Your one-stop workbench for onboarding a new data source into Cribl, from first look to deployable pack. Look up any device or log source in Goatpedia, sanitize real samples so sensitive data stays private, then build a validated Cribl Stream Pack (parsing, field mapping to your SIEM's schema, a route and your sample), deployed to a worker group and scored on it.
 
 ## What this app does
 

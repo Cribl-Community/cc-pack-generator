@@ -1,17 +1,24 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, Fragment, type ReactNode, type CSSProperties } from 'react';
+import { taFilesToPersist, taAppIdOf, packTaToReuse, offeredTaMode } from './splunk-ta';
+import { usageDeployFields, usageDecisionFor, usageOptimizedPipelineId } from './usage-pack';
+import UsageReadsStep from './UsageReadsStep';
+import { setUsageMode, usageStepApplies, usageStepSummary, USAGE_NOTHING_TO_ADD, USAGE_STEP_TITLE } from './usage-reads-step';
+import { withUsageReadme, withPackUsageReadme, withUsageScoreFields } from './usage-readme';
+import { TA_MODE_SPLUNK } from './splunk-ta-modal';
 import goatImg from './assets/goat-header.webp';
 import goatGrazeImg from './assets/cribl-goat-graze.webp';
 import type { WizardState, SourceMode, DestFormat } from './types';
-import { buildPack, toKebab, getPipelineId, getSampleName, getParserFieldNames, hasGoldenFormatPath, goldenPathMatchesSample, sampleFingerprint, fingerprintsMatch, scoreValueCoverage, scoreSchemaMappingFromExtraction, getBlockingContractErrors, canonicalizeSourcetype, getParserForSourcetype, getDatatypeParserFunctions, matchDatatypeParserBySample, matchGoldenSourceBySample, matchJsonSignature, matchWindowsEventXml, recommendDestFormatsForSample, asimSchemaOptions, ocsfSchemaOptions, concretizeAsimFormat, concretizeCimFormat, concretizeOcsfFormat, isCimFormat, isOcsfFormat, isOcsfScoredFormat, isCefFormat, cimModelForFormatKey, inferDataClass, describeSourcetype, recognizeSourcetype, recognizeCefSource, getSupportedSourcetypeCatalog, searchSupportedSourcetypes, getFamilyTokenVariants, getMultiFormatSpec, buildSampleGroundingContext, explainValueCoverageGaps, shapeMappedEventForDisplay, type MultiFormatSpec, type SampleGrounding, type ContractLintFinding, type CoverageGapDetail } from './pack-builder';
+import { buildPack, toKebab, getPipelineId, getSampleName, getParserFieldNames, hasGoldenFormatPath, goldenPathMatchesSample, sampleFingerprint, fingerprintsMatch, scoreValueCoverage, scoreSchemaMappingFromExtraction, getBlockingContractErrors, canonicalizeSourcetype, getParserForSourcetype, getDatatypeParserFunctions, recommendDestFormatsForSample, asimSchemaOptions, ocsfSchemaOptions, concretizeAsimFormat, concretizeCimFormat, concretizeOcsfFormat, isCimFormat, isOcsfFormat, isOcsfScoredFormat, isCefFormat, cimModelForFormatKey, inferDataClass, describeSourcetype, recognizeSourcetype, getSupportedSourcetypeCatalog, searchSupportedSourcetypes, getFamilyTokenVariants, getMultiFormatSpec, buildSampleGroundingContext, explainValueCoverageGaps, shapeMappedEventForDisplay, type MultiFormatSpec, type SampleGrounding, type ContractLintFinding, type CoverageGapDetail } from './pack-builder';
 import { generateSamples, hasBuiltInSamples, SOURCETYPES } from './ai-samples';
-import { listGroups, listPacks, listPackPipelines, getPackPipeline, getPackSample, uploadPackSample, liveCapture, downloadSample, listGroupAndPackSamples, downloadPackSample, isSanitisedLibrarySampleName, aiValidate, aiSamples, aiAdvise, aiMapping, aiParse, detectSourcetypeApi, deploy, aiAvailable, validatePipeline, previewPipeline, previewPipelineProfile, repairPipeline, getGoldenPipeline, getGoldenPart, fetchReferenceAvailability, fetchReferenceSample, extendResolvedSample, fetchReferenceLookups, healLookup, auditDatatypes, ensureDatatypeOverlay, logPipelineScore, checkLakeExportHealth, checkAiHealth, repairQuality, fetchAvailableGoldens, importGoldens, sendLakeTestEvent, testGoldenAccess, testSanitisedSampleAccess, listWorkers, backgroundGroupBlockReason, listLakeDatasets, listSearchDatasets, listSearchDatatypes, deploySearchDatatype, attachSearchDatatypes, deploySearchDashboard, listOutputs, ensureLakeOutput, ensureLakeDataset, deleteLakeDataset, setMasterRoutes, createDemoDatagen, scanDemo, cleanupDemo, patchPipeline, commitDeploy, getCriblCreds, testCriblCreds, saveCriblCreds, getRunMode, fetchPushableGoldens, pushGoldens, fetchSampleLibrarySummary, saveBatchCheckpoint, loadBatchCheckpoint, clearBatchCheckpoint, analyzeBuildTrace, type PushableGolden, type AvailableGolden, type WorkerHealth, type LakeDataset, type SearchDataset, type SearchDatatype, type DemoScanResult, type DemoOutput, type BatchCheckpoint } from './api';
+import { listGroups, listPacks, listPackPipelines, readPackSplunkTa, getPackPipeline, getPackSample, uploadPackSample, liveCapture, downloadSample, listGroupAndPackSamples, downloadPackSample, isSanitisedLibrarySampleName, aiValidate, aiSamples, aiAdvise, aiMapping, aiParse, detectSourcetypeApi, deploy, aiAvailable, validatePipeline, previewPipeline, previewPipelineProfile, repairPipeline, getGoldenPipeline, getGoldenPart, fetchReferenceAvailability, fetchReferenceSample, extendResolvedSample, fetchReferenceLookups, healLookup, auditDatatypes, ensureDatatypeOverlay, logPipelineScore, checkLakeExportHealth, checkAiHealth, repairQuality, fetchAvailableGoldens, importGoldens, sendLakeTestEvent, testGoldenAccess, testSanitisedSampleAccess, listWorkers, backgroundGroupBlockReason, listLakeDatasets, listSearchDatasets, listSearchDatatypes, deploySearchDatatype, attachSearchDatatypes, deploySearchDashboard, listOutputs, ensureLakeOutput, ensureLakeDataset, deleteLakeDataset, setMasterRoutes, createDemoDatagen, scanDemo, cleanupDemo, patchPipeline, commitDeploy, getCriblCreds, testCriblCreds, saveCriblCreds, getRunMode, fetchPushableGoldens, pushGoldens, fetchSampleLibrarySummary, saveBatchCheckpoint, loadBatchCheckpoint, clearBatchCheckpoint, analyzeBuildTrace, type PushableGolden, type AvailableGolden, type WorkerHealth, type LakeDataset, type SearchDataset, type SearchDatatype, type DemoScanResult, type DemoOutput, type BatchCheckpoint } from './api';
 import { buildPostProcessFunctions, postProcessLookupsFor, postProcessSampleEvents, getPostProcessPair, postProcessSchemaOptions, POSTPROCESS_SOURCE_FORMATS, POSTPROCESS_DEST_FORMATS, isNoPairPostProcessDestination, postProcessFamilyOf } from './postprocess-builder';
 import { isRawPassthroughDestination } from './postprocess-optimization';
 import { parseOcsfGuidance } from './ocsf-schema';
-import { classifyXsiamSampleFormat, resolveXsiamForBuild } from './xsiam-builder';
+import { classifyXsiamSampleFormat, resolveXsiamForBuild, xsiamRequiredFormatMessage } from './xsiam-builder';
 import { getRequiredXsiamSampleFormat } from './xsiam-cef-samples';
 import { describeSampleFormat, flattenEventsToLines, GENERATED_SAMPLE_COUNT, SAMPLE_EXTEND_FLOOR, sampleFormatMatchesVariant, sampleVariantsPresent, type SampleFormatDescription } from './sample-library';
 import { aiSampleSnippet, sampleNeedsSanitising, UnsanitisedSampleError } from './sample-sanitise';
+import { detectSourcetypeFromSample } from './sample-sourcetype-detect';
 import { goldenWireFormatForSample } from './golden-variant';
 import { sampleGenerationAttemptModes } from './ai-budget';
 // Several megabytes of reference data and golden bodies. Neither is needed to paint
@@ -19,8 +26,10 @@ import { sampleGenerationAttemptModes } from './ai-budget';
 const loadBundledData = () => import('./bundled-data');
 const loadBundledGoldens = () => import('./bundled-goldens');
 import { seedGoldenDefaultsSafely } from './golden-bundle-loader';
+import { commitSourcetypeOverride, sourcetypeCardView, type SourcetypeOverrideCommit } from './sourcetype-override';
 import goldenSourcetypeNameList from '../config/golden-sourcetype-names.json';
 import { setBundledDataLoader, setBundledGoldensLoader } from './api';
+import { normalizeSampleText, unwrapJsonArraySample, xmlRepairNotice, repairXmlEventBreaking as pureRepairXmlEventBreaking } from './sample-io';
 // Registers the ONE real loaders for every `bundled()`/`bundledGoldens()` call
 // site in api.ts — see that file's injected-loader declaration for why this
 // can't be a direct `import()` there. App.tsx is the browser entry; the
@@ -29,6 +38,9 @@ import { setBundledDataLoader, setBundledGoldensLoader } from './api';
 // (and the 11+ MB config/golden-pipelines.json behind the latter) at all.
 setBundledDataLoader(loadBundledData);
 setBundledGoldensLoader(loadBundledGoldens);
+// Same reason for the reference-parser index (spec 295): staged-build.ts is in
+// the Backend Function graph, so its lazy import is registered here, not there.
+setNeighbourIndexLoader(() => import('../config/golden-neighbour-index.json'));
 import { readRowSample, type RowSampleReading } from './batch-probe';
 import { batchSampleConflictMessage, batchSampleKey, batchSampleSourcetype, findBatchSampleConflicts, fitBatchRowSample, isRowSampleKey, BATCH_ROW_SAMPLE_SOURCE_MODE } from './batch-row-sample';
 import {
@@ -44,6 +56,8 @@ import { fetchVendorFieldOffers, importVendorFieldOffers, vendorPoolNotice, type
 import { canConfirmInline, checkTiles, preflightBusyView, decisionQueue, explainCheckRow, scopedQueue, selectionAfterRemove, sampleActionLabel, sampleNote, stepperFor, type CheckRowFacts, type Rich } from './batch-check-view';
 import { forecastSamples, sampleForecastIsWeak, sampleForecastLabel, type StoreLookup } from './sample-forecast';
 import { estimateBatch, loadRowTimings, measuredTimeLeft, recordBatchTimings, rowBuildPath, saveRowTimings, formatDuration, formatRoughRange } from './batch-estimate';
+import { deployTargetStatus, defaultDeployTarget, captureBlock } from './deploy-target';
+import { loadLastDeployTarget, saveLastDeployTarget } from './deploy-target-store';
 import { applyRowPatch, batchPhaseLabel, createAsyncCache, isBatchPhaseTerminal, preflightSampleTier, runPackGroups, batchRunChoices, groupPickBlock, capBatchRows, batchFileCapNotice, clampBatchParallel, openBatchRunBlock, BATCH_FOREGROUND_CONCURRENCY, BATCH_BACKGROUND_MAX_ROWS, MAX_BATCH_CONCURRENCY, type BatchPhase } from './batch-runtime';
 import {
   backgroundBatchSupported, dismissBatchBackgroundRun, loadActiveBatchBackgroundRun,
@@ -65,16 +79,18 @@ import type { BackgroundBatchCheckpoint } from './background-batch';
 import { applyStandaloneBatchProvider, backgroundAiSnapshot, loadSettings, STANDALONE_BATCH_PROVIDERS, type AiProvider } from './settings-store';
 import { identifyUniqueNames, mapSettledWithConcurrency, preflightCount, preflightRowMatches, preflightSampleMatches, PREFLIGHT_FILTER_LABEL, samplesStillToResolve, type PreflightFilter, type PreflightFilterRow } from './preflight-filter';
 import { averageStageScores, inferFromPipelineId, resolveDetectedSourcetype, splitPipelineFunctions } from './pipeline-stages';
-import { buildTraceJson, describeStoredGoldens, summarizeBuildTraceForAi, type BuildTrace } from './build-trace';
+import { buildTraceJson, complexityLineForPipeline, describeStoredGoldens, inspectionForPipeline, summarizeBuildTraceForAi, type BuildTrace } from './build-trace';
 import { batchResultRecord, batchResultsCsv, batchResultsJson } from './batch-results';
 import { parseBatchCsv } from './batch-csv';
 import { formatFunctionTypes, functionComposition } from './function-composition';
 import { optimizePipelineStages, type OptimizeGoal, type OptimizeStageResult } from './optimize-pipeline';
 import { applyDeterministicScore, generateBestPack, KNOWN_PARSER_SOURCETYPES, resolveDestFormat as resolveDestFmt } from './pack-orchestrator';
-import { resolveBatchCommit, resolveConflictRepair, runPostDeployQuality, type DeployedPipelineRef as DeployedPipeline } from './quality-flow';
+import { resolveBatchCommit, resolveConflictRepair, runPostDeployQuality, splunkTaScoreContext, ngsiemParserScoreContext, usageOptimizedDeployedRef, type DeployedPipelineRef as DeployedPipeline } from './quality-flow';
+import { NGSIEM_PARSER_FORMAT } from './ngsiem-parser';
 import {
-  buildStagedPipeline, resolveParseFunctions, scoreStage, extractParsedFieldNames,
-  type ExpStageId, type ExpStageResult, type ExpStageStats, type PreparedExtraction,
+  buildStagedPipeline, flowDestinationBuildOpts, resolveParseFunctions, scoreStage, extractParsedFieldNames,
+  neighbourParseExamples, neighbourExamplesEnabled, neighbourLogLine, setNeighbourIndexLoader,
+  type ExpStageId, type ExpStageResult, type ExpStageStats, type PreparedExtraction, type ParseExamplesUse,
 } from './staged-build';
 import type { DatatypeAudit } from './api';
 import type { AiParseFunctions, ValidationReport, ReferenceAvailability, PreDeployResult, CriblPipelineProfile } from './api';
@@ -228,15 +244,16 @@ import { isSentinelIngestionTable, resolveSentinelTable, sentinelDestinationSugg
 import { cimModelSuggestions, cimModelPickerOptions, resolveCimModel } from './cim-knowledge';
 import AiSettingsModal from './AiSettings';
 import FlowDestination from './FlowDestination';
-import { WIZARD_MODES, RAIL_JOURNEYS, HERO_FLOW, wizardSteps, canJumpToStep, isBusyStep, type WizardMode, type RailAction, type RailJourneyAction } from './wizard-steps';
+import { WIZARD_MODES, RAIL_JOURNEYS, HERO_FLOW, liteOffReason, wizardSteps, firstStep, canJumpToStep, isBusyStep, type WizardMode, type RailAction, type RailJourneyAction } from './wizard-steps';
 import {
   captureWizardDraftBeforeUnload, clearWizardDraft, isPackBuildDraftMode, loadWizardDraft,
-  saveWizardDraft, serializeWizardDraft, shouldPersistWizardDraft, wizardDraftLabel,
+  saveWizardDraft, serializeWizardDraft, shouldPersistWizardDraft, wizardDraftLabel, wizardResumeStep,
   type PackModeDraft, type SerializeWizardDraftInput, type WizardDraftDocument,
 } from './wizard-draft';
 import { useWizardHistoryGuard } from './wizard-history';
 import GoatpediaPage from './GoatpediaPage';
-import { EMPTY_FLOW_PP, flowBuildFormat, flowDestOptions, flowReductionToggles, flowSummary, ppEffectiveFormat, ppOutputLabel, ppOutputsToBuild, ppPackIdFor, type FlowPpState, type FlowPpOutput, flowBlockedReason, flowPackCheck, ppPackCheck, FLOW_ROUTE_FILTER, flowPackId, flowDefaultPackName, flowSourceLabel, ppPackNameFor, flowFormatInfo, flowBuildPercent, flowBuildCounts, type FlowLiveFormat, type FlowLivePp, type FlowBuildPhase, flowModelPick, flowCreep, flowRunningActivity, upstreamSampleEvents } from './flow-builder';
+import { LITE } from './build-flavor';
+import { EMPTY_FLOW_PP, flowBuildFormat, flowScoreFormat, flowDestOptions, flowReductionToggles, flowSummary, ppEffectiveFormat, ppOutputLabel, ppOutputsToBuild, ppPackIdFor, type FlowPpState, type FlowPpOutput, flowBlockedReason, flowPackCheck, ppPackCheck, FLOW_ROUTE_FILTER, flowPackId, flowDefaultPackName, flowSourceLabel, ppPackNameFor, flowFormatInfo, flowBuildPercent, flowBuildCounts, type FlowLiveFormat, type FlowLivePp, type FlowBuildPhase, flowModelPick, flowCreep, flowRunningActivity, upstreamSampleEvents } from './flow-builder';
 import {
   DEMO_EVENTS_PER_SEC, DEMO_LAKE_OUTPUT, DEMO_MAX_FORMATS, DEMO_MAX_SOURCES, DEMO_OCSF_REPLAY_ID, demoCleanupSelection, demoNamespacesIn, demoDefaultCells, demoEventsPerSecond, demoMergeCells, demoNames, demoNsOfRoute, demoTargets,
   demoFailureReason, planDemoFlow, type DemoCell, type DemoPlan,
@@ -244,9 +261,9 @@ import {
 import { SampleLibraryModal } from './sample-library-panel';
 import WhiteboardsPage from './WhiteboardsPage';
 import { safeGetItem, safeSetItem } from './safe-storage';
-import { runDemoDeploy, type DemoResult, type DemoSource } from './demo-deploy';
+import { resolveOwnSampleFirst, runDemoDeploy, type DemoResolvedSample, type DemoResult, type DemoSource } from './demo-deploy';
 import { deploymentRecord, groupNeighbours, markGroupReleased, recordDeployment, type DemoSeed } from './discovery-demo-seed';
-import { listBoards, loadBoard, loadLibrary, saveBoard } from './whiteboard-store';
+import { listBoards, loadBoard, loadBoardSample, loadLibrary, saveBoard } from './whiteboard-store';
 import type { WhiteboardIndexEntry } from './whiteboard/types';
 import { TOOL_AREAS, toolTabs, toolLink, resolveToolPage, sampleLibraryView, settingsHealth, type ToolPage, type ToolLink, type SettingsTab, type SamplesTab } from './tool-pages';
 import { DOC_OPEN_MESSAGE, type AppDocId } from './doc-ids';
@@ -689,7 +706,7 @@ void ValidationPanel;
 // 'experiment' (Create new pack) wizard whose destination step is the bottom-up
 // flow canvas, and whose build also creates the post-processing packs.
 type PackMode = 'add-pipeline' | 'batch' | 'demo' | 'experiment' | 'post-process' | 'flow' | 'goatpedia';
-type Step = 'mode' | 'select-group' | 'select-pack' | 'select-action' | 'select-pipeline' | 'optimize-goals' | 'optimize-sample' | 'optimize-running' | 'optimize-done' | 'name' | 'source' | 'destination' | 'ai-analysis' | 'options' | 'review' | 'deploying' | 'done' | 'batch-upload' | 'batch-preflight' | 'batch-running' | 'batch-done' | 'batch-bg-running' | 'demo-group' | 'demo-sources' | 'demo-destinations' | 'demo-routing' | 'demo-deploying' | 'demo-done' | 'demo-cleanup' | 'demo-cleanup-done' | 'experiment-setup' | 'experiment-running' | 'experiment-done' | 'pp-formats' | 'goatpedia';
+type Step = 'mode' | 'select-group' | 'select-pack' | 'select-action' | 'select-pipeline' | 'optimize-goals' | 'optimize-sample' | 'optimize-running' | 'optimize-done' | 'name' | 'source' | 'destination' | 'usage-reads' | 'ai-analysis' | 'options' | 'review' | 'deploying' | 'done' | 'batch-upload' | 'batch-preflight' | 'batch-running' | 'batch-done' | 'batch-bg-running' | 'demo-group' | 'demo-sources' | 'demo-destinations' | 'demo-routing' | 'demo-deploying' | 'demo-done' | 'demo-cleanup' | 'demo-cleanup-done' | 'experiment-setup' | 'experiment-running' | 'experiment-done' | 'pp-formats' | 'goatpedia';
 
 // One selected source in the demo builder.
 // DemoSource / DemoResult live in src/demo-deploy.ts with the deployer.
@@ -1439,6 +1456,18 @@ function App() {
   const [flowPp, setFlowPp] = useState<FlowPpState>(EMPTY_FLOW_PP);
   const [flowPpResults, setFlowPpResults] = useState<{ label: string; packId: string; pipelineId: string; optimize: boolean; error?: string; destFormat?: string; stages?: ExpStageResult[] }[]>([]);
   const [state, setState] = useState<WizardState>(initialState);
+  // The TA chosen in the Splunk TA modal (files + card facts); its sourcetype/index also go to state.splunkTa.
+  const [taSel, setTaSel] = useState<import('./splunk-ta-modal').TaSelection | null>(null);
+  // A draft (or rebuild) that holds the TA reloads it here, with no prompt step.
+  // It follows state.splunkTa: no TA there → none here (Start Again, a draft without one); a different
+  // TA there (another draft restored) → reload it, so the card never shows a TA the build will not use.
+  useEffect(() => {
+    const t = state.splunkTa;
+    if (!t?.files?.length) { if (taSel) setTaSel(null); return; }
+    const sig = (fs: { path: string; text: string }[]) => fs.map(f => `${f.path}:${f.text.length}`).sort().join('|');
+    if (taSel && taSel.sourcetype === t.sourcetype && sig(taFilesToPersist(taSel.files)) === sig(t.files)) return;
+    setTaSel({ files: t.files, sourcetype: t.sourcetype, index: t.index, indexTimeKeys: t.indexTimeKeys, name: null, version: null, matched: 0, total: 0, missingLookups: 0, ...(t.sourceFromEvent ? { sourceFromEvent: true } : t.source ? { source: t.source } : {}), ...(t.indexTimeOff?.length ? { indexTimeOff: t.indexTimeOff } : {}), mode: offeredTaMode(t.mode) });
+  }, [state.splunkTa, taSel]);
   const [sourcetype, setSourcetype] = useState('');
   const [customSourcetype, setCustomSourcetype] = useState('');
   const [isCustomSourcetype, setIsCustomSourcetype] = useState(false);
@@ -1531,6 +1560,10 @@ function App() {
   const [packPipelinesError, setPackPipelinesError] = useState('');
   const [packsLoading, setPacksLoading] = useState(false);
   const [groupsError, setGroupsError] = useState('');
+  // Has listGroups answered yet? Until it has, the flow's deploy picker says
+  // "Loading worker groups…", never "No worker group has a live worker."
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
+  const [groupsLoading, setGroupsLoading] = useState(false);
   const [packsError, setPacksError] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
   const [packFilter, setPackFilter] = useState('');
@@ -1573,6 +1606,8 @@ function App() {
   const [sanitiseWarning, setSanitiseWarning] = useState<string | null>(null);
   const [samplesListLoading, setSamplesListLoading] = useState(false);
   const [detectedSourcetype, setDetectedSourcetype] = useState('');
+  const [overrideDraft, setOverrideDraft] = useState('');
+  const [lastOverrideCommit, setLastOverrideCommit] = useState<SourcetypeOverrideCommit | null>(null);
   const sourcetypeSelectionOrigin = useRef<'none' | 'auto' | 'user'>('none');
   const [detectConfidence, setDetectConfidence] = useState('');
   const [detectReason, setDetectReason] = useState('');
@@ -2085,6 +2120,9 @@ function App() {
   // The background group picker must not grey out every tile before the health
   // fetch returns, so it gates on this rather than on the map being non-empty.
   const [workerHealthLoaded, setWorkerHealthLoaded] = useState(false);
+  // In-flight /master/workers request and its sequence number (refreshWorkerHealth).
+  const healthReqRef = useRef<Promise<void> | null>(null);
+  const healthSeqRef = useRef(0);
   const [demoSources, setDemoSources] = useState<DemoSource[]>([]);
   const [demoSourceInput, setDemoSourceInput] = useState('');
   const [demoSourceValidating, setDemoSourceValidating] = useState(false);
@@ -2172,6 +2210,18 @@ function App() {
     }
     return next;
   });
+  // Rebuild / upgrade of an existing pack (add or improve a pipeline in it, or overwrite it):
+  // the TA the pack keeps under data/destination-formats/splunk-ta/<app-id>/ is read back and
+  // reused without asking (packTaToReuse). A TA the wizard already holds wins. Where the pack
+  // cannot be read (iframe: no export grant) the user adds the TA as before.
+  const reusePackTa = async (packId: string) => {
+    if (!packId || state.splunkTa?.files?.length) return;
+    const { entries } = await readPackSplunkTa(selectedGroup || state.workerGroup, packId);
+    const r = packTaToReuse(state.splunkTa, entries, TA_MODE_SPLUNK);
+    if (!r) return;
+    setState(s => (s.splunkTa?.files?.length ? s : { ...s, splunkTa: r.splunkTa }));
+    setWizardDraftNotice(`Reusing the Splunk TA ${r.splunkTa.appId} stored in pack ${packId.toLowerCase()} — no need to add it again.`);
+  };
 
   // Reset all wizard content back to a clean slate for "Start Again".
   // Deliberately preserves cross-run infrastructure/connection state:
@@ -2179,6 +2229,8 @@ function App() {
   // connection status (aiStatus/aiStatusMsg) — those are not part of a run.
   const resetAll = () => {
     setState(initialState);
+    // The TA is customer-written: it must not carry over into the next wizard run.
+    setTaSel(null);
     setStep('mode');
     setPackMode('experiment');
     setFlowOptimize({});
@@ -2187,6 +2239,9 @@ function App() {
     setFlowOverwrite(false);
     setFlowPpOverwrite(false);
     setFlowNameEdited(false);
+    // Worker health is a point-in-time snapshot, not connection state: a worker
+    // may connect or go away between runs, so the next run must load it afresh.
+    setWorkerHealthLoaded(false);
     setFlowPp(EMPTY_FLOW_PP);
     setFlowPpResults([]);
     setSourcetype('');
@@ -2244,6 +2299,8 @@ function App() {
     setExistingSampleLabel('');
     setSamplesListLoading(false);
     setDetectedSourcetype('');
+    setOverrideDraft('');
+    setLastOverrideCommit(null);
     sourcetypeSelectionOrigin.current = 'none';
     setDetectConfidence('');
     setDetectReason('');
@@ -2412,6 +2469,13 @@ function App() {
   const [railCollapsed, setRailCollapsed] = useState(() => safeGetItem('pg-rail-collapsed') !== '0');
   // Which journey is open in the accordion. A navigation into a journey opens that one.
   const [railJourney, setRailJourney] = useState<string | null>(null);
+  // 360 Workbench Lite: the message for a greyed-out feature someone clicked. Clears itself.
+  const [liteNote, setLiteNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (!liteNote) return;
+    const t = window.setTimeout(() => setLiteNote(null), 8000);
+    return () => window.clearTimeout(t);
+  }, [liteNote]);
   useEffect(() => {
     const id = toolPage?.area === 'samples' ? 'learn'
       : toolPage?.area === 'whiteboards' ? 'show'
@@ -2466,8 +2530,12 @@ function App() {
     if (!isPackBuildDraftMode(snap.packMode)) return;
     const handle = window.setTimeout(() => {
       void saveWizardDraft(serializeWizardDraft({ ...snap, packMode: snap.packMode as PackModeDraft })).then(r => {
-        if (r.trimmedSample) setWizardDraftNotice('Sample was trimmed to fit storage — re-paste or re-upload if you need the full text.');
-        else if (!r.ok) setWizardDraftNotice('Draft saved in this browser only — reopening the Cribl app may not restore it.');
+        const notes: string[] = [];
+        if (r.savedTo.length === 0) notes.push('Draft was not saved — storage refused it.');
+        else if (!r.ok) notes.push('Draft saved in this browser only — reopening the Cribl app may not restore it.');
+        if (r.droppedTaFiles) notes.push('The Splunk TA files were too large to keep in the saved draft (your sample is kept) — re-add the TA after resuming.');
+        if (r.trimmedSample) notes.push('Sample was trimmed to fit storage — re-paste or re-upload if you need the full text.');
+        if (notes.length) setWizardDraftNotice(notes.join(' '));
       });
     }, 400);
     return () => window.clearTimeout(handle);
@@ -2751,7 +2819,8 @@ function App() {
         return { ok: false, reason };
       }
     }
-    const res = await logPipelineScore(data);
+    // Spec 299: the usage counts ride along (counts only — never a query, dashboard or title).
+    const res = await logPipelineScore(withUsageScoreFields(data, state));
     setScoreLogTally(t => res.ok
       ? { logged: t.logged + 1, dropped: t.dropped, lastReason: t.lastReason }
       : { logged: t.logged, dropped: t.dropped + 1, lastReason: res.reason || t.lastReason });
@@ -2760,11 +2829,15 @@ function App() {
 
   const fetchWorkerGroups = async () => {
     setGroupsError('');
+    setGroupsLoading(true);
     try {
       const groups = await listGroups();
       setWorkerGroups(groups);
+      setGroupsLoaded(true);
     } catch (err: unknown) {
       setGroupsError(err instanceof Error ? err.message : 'Failed to load worker groups');
+    } finally {
+      setGroupsLoading(false);
     }
   };
 
@@ -2780,6 +2853,55 @@ function App() {
     }
     setPacksLoading(false);
   };
+
+  // The ONE flow group handler. The pack band's picker gets it as `onGroup: onFlowGroup`,
+  // and the Source step's "Worker group for samples" selects call it too, so a group
+  // chosen for samples also pre-fills the deploy target.
+  const onFlowGroup = (id: string) => {
+    setSelectedGroup(id);
+    update({ workerGroup: id });
+    setFlowOverwrite(false);
+    setFlowPpOverwrite(false);
+    void fetchPacks(id);
+  };
+
+  const flowLoading = packMode === 'flow' && (step === 'source' || step === 'destination');
+  // Build pack flow has no Group step, so a failed group load must be retryable
+  // where the user is: the Flow screen's Deploy to picker and the Source tiles.
+  const retryFlowGroups = () => {
+    if (workerGroups.length === 0) void fetchWorkerGroups();
+    if (!workerHealthLoaded) void refreshWorkerHealth();
+  };
+  // Entering a Build pack flow takes a FRESH worker-health snapshot, as the old
+  // select-group step did each time it opened: a snapshot from an earlier flow,
+  // Demo or Batch would keep a since-connected group disabled (Cribl AI) or a
+  // since-emptied one picked by default. Until it lands, health reads as null
+  // ("Checking workers…"), which blocks nothing.
+  useEffect(() => {
+    if (!flowLoading) return;
+    setWorkerHealthLoaded(false);
+    void refreshWorkerHealth(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowLoading]);
+  // Runs per step (not only when flowLoading flips), so a load that failed on
+  // Source is tried again on entering the Flow screen.
+  useEffect(() => {
+    if (flowLoading && !groupsLoading) retryFlowGroups();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowLoading, step]);
+
+  // Entering Destination in flow mode: pick the default target unless the
+  // user already chose a selectable group.
+  useEffect(() => {
+    if (!(packMode === 'flow' && step === 'destination')) return;
+    if (workerGroups.length === 0) return;
+    const cur = selectedGroup || state.workerGroup;
+    const health = workerHealthLoaded ? workerHealth : null;
+    if (cur && workerGroups.some(g => g.id === cur) && deployTargetStatus({ group: cur, health, criblAi: isCriblAiActive() }).selectable) return;
+    const pick = defaultDeployTarget({ groups: workerGroups, health, criblAi: isCriblAiActive(), lastUsed: loadLastDeployTarget() });
+    if (pick && pick !== cur) onFlowGroup(pick);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, packMode, workerGroups, workerHealthLoaded, workerHealth]);
 
   useEffect(() => {
     if ((step === 'select-group' || step === 'select-pack') && workerGroups.length === 0) {
@@ -2838,12 +2960,23 @@ function App() {
   // Refresh only per-group worker health, leaving the group list untouched.
   // Used by the background batch picker, which already has the groups and just
   // needs to know which of them have a worker that can run its Backend Function.
-  const refreshWorkerHealth = async () => {
-    const health = await listWorkers().catch(() => null);
-    if (health) {
-      setWorkerHealth(health);
-      setWorkerHealthLoaded(true);
-    }
+  // `fresh` starts a new request even while one is in flight (a new flow must not
+  // reuse a snapshot asked for before it began); otherwise concurrent callers
+  // share the in-flight one. Only the newest request's answer is applied.
+  const refreshWorkerHealth = (fresh = false): Promise<void> => {
+    if (!fresh && healthReqRef.current) return healthReqRef.current;
+    const seq = ++healthSeqRef.current;
+    const req: Promise<void> = listWorkers().catch(() => null).then(health => {
+      if (seq !== healthSeqRef.current) return;
+      if (health) {
+        setWorkerHealth(health);
+        setWorkerHealthLoaded(true);
+      }
+    }).finally(() => {
+      if (healthReqRef.current === req) healthReqRef.current = null;
+    });
+    healthReqRef.current = req;
+    return req;
   };
 
   // Load worker groups + per-group worker health for the demo group picker.
@@ -2856,6 +2989,7 @@ function App() {
         listWorkers().catch(() => ({} as Record<string, WorkerHealth>)),
       ]);
       if (workerGroups.length === 0) setWorkerGroups(groups);
+      setGroupsLoaded(true);
       setWorkerHealth(health);
       setWorkerHealthLoaded(true);
     } catch (err: unknown) {
@@ -3027,20 +3161,36 @@ function App() {
     ns: demoOrigin?.ns || '',
   });
 
-  // Resolve sample events for a source — prefer a real reference, fall back to AI.
-  const resolveDemoSampleEvents = async (sourcetype: string, log: (m: string) => void): Promise<string> => {
-    const requiredFormat = getRequiredXsiamSampleFormat(sourcetype, demoDestFormats);
-    try {
-      const ref = await fetchReferenceSample(
-        sourcetype,
-        requiredFormat,
-        requiredFormat ? { extend: false } : undefined,
-      );
-      if (ref.available && Array.isArray(ref.events) && ref.events.length > 0) {
-        log(`  Using reference sample (${ref.events.length} events${requiredFormat ? `, required ${requiredFormat.toUpperCase()}` : ''})`);
-        return flattenEventsToLines(ref.events);
-      }
-    } catch { /* fall through to AI */ }
+  // Resolve sample events for a source — the board's own sample first (spec 296 Part A),
+  // else a real reference, else AI.
+  const resolveDemoSampleEvents = async (sourcetype: string, log: (m: string) => void): Promise<DemoResolvedSample> => {
+    const boardId = demoOrigin?.boardId;
+    // Own sample first (resolveOwnSampleFirst, src/demo-deploy.ts): it resolves as
+    // { events, sourceMode, sanitised, tier: 'user' } and logs only "Using your own sample
+    // for <st> (<N> events, <label>)" — never a line. It is never extended or topped up
+    // by AI: when it is found, the reference path below does not run at all.
+    return resolveOwnSampleFirst(sourcetype, {
+      loadOwn: (st) => (boardId ? loadBoardSample(boardId, st) : Promise.resolve(null)),
+      log,
+      reference: async (): Promise<DemoResolvedSample> => {
+        const requiredFormat = getRequiredXsiamSampleFormat(sourcetype, demoDestFormats);
+        try {
+          const ref = await fetchReferenceSample(
+            sourcetype,
+            requiredFormat,
+            requiredFormat ? { extend: false } : undefined,
+          );
+          if (ref.available && Array.isArray(ref.events) && ref.events.length > 0) {
+            log(`  Using reference sample (${ref.events.length} events${requiredFormat ? `, required ${requiredFormat.toUpperCase()}` : ''})`);
+            return { events: flattenEventsToLines(ref.events), tier: 'reference' };
+          }
+        } catch { /* fall through to AI */ }
+        return { events: await generateDemoSampleEvents(sourcetype, requiredFormat, log), tier: 'ai-generated' };
+      },
+    });
+  };
+  // The demo's AI sample fallback (no own sample, no reference).
+  const generateDemoSampleEvents = async (sourcetype: string, requiredFormat: ReturnType<typeof getRequiredXsiamSampleFormat>, log: (m: string) => void): Promise<string> => {
     // AI generation with a bounded retry. The backend times out a stalled
     // Bedrock call at 90s (reasoning models are slow/variable under load), which
     // surfaces here as a throw OR an empty events array — retry once on EITHER.
@@ -3139,7 +3289,10 @@ function App() {
       const deployed = await runDemoDeploy({
         group, plan, sources: demoSources,
         lake: demoLakeDataset
-          ? { datasetId: demoLakeDataset, ...(demoLakeCreate && demoLakeCreate.datasetId === demoLakeDataset ? { create: { retentionPeriodInDays: demoLakeCreate.retentionPeriodInDays } } : {}) }
+          ? (demoLakeCreate && demoLakeCreate.datasetId === demoLakeDataset
+            ? { datasetId: demoLakeDataset, create: { retentionPeriodInDays: demoLakeCreate.retentionPeriodInDays } }
+            // A picked existing dataset: its listed storage format decides the Lake output's (spec 296 Part C).
+            : { datasetId: demoLakeDataset, format: demoLakeDatasets.find(d => d.id === demoLakeDataset)?.format ?? 'json' })
           : null,
         reductionToggles, thresholds: demoThresholds, shareOn: demoShareOn, normalModel: demoQ.normalModel,
       }, {
@@ -3748,7 +3901,7 @@ function App() {
       };
       const idx: Record<ExpStageId, number> = { extraction: 0, mapping: 1, optimization: 2 };
       // Map each stage result from the shared builder onto the report cards.
-      const onStage = (r: { stage: ExpStageId; source: ExpStageResult['source']; score: number | null; band: ExpStageResult['band']; reasons: string[]; out: any[]; detail?: { from: string; to: string; expr: string }[]; appliedOptimizations?: { label: string; description: string; reduction?: number }[]; stats?: ExpStageStats }) => {
+      const onStage = (r: { stage: ExpStageId; source: ExpStageResult['source']; score: number | null; band: ExpStageResult['band']; reasons: string[]; out: any[]; detail?: { from: string; to: string; expr: string }[]; appliedOptimizations?: { label: string; description: string; reduction?: number }[]; stats?: ExpStageStats; decidesOverall?: boolean }) => {
         const debug: ExpStageResult['debug'] = { outputEvent: r.out[0], stats: r.stats };
         if (r.stage === 'extraction') {
           debug.sampleRaw = state.sampleEvents.trim().split('\n').filter(Boolean)[0];
@@ -3758,7 +3911,7 @@ function App() {
         } else if (r.stage === 'optimization') {
           debug.appliedOptimizations = r.appliedOptimizations;
         }
-        patch(idx[r.stage], { status: r.score === null && r.stage === 'mapping' ? 'skipped' : 'done', score: r.score, band: r.band, source: r.source, reasons: r.reasons, debug });
+        patch(idx[r.stage], { status: r.score === null && r.stage === 'mapping' ? 'skipped' : 'done', score: r.score, band: r.band, source: r.source, reasons: r.reasons, ...(r.decidesOverall ? { decidesOverall: true } : {}), debug });
         // The next stage starts right away: show it running (the Build screen's bar and timer follow it).
         const next = results.findIndex(st => st.status === 'pending');
         if (next > idx[r.stage]) patch(next, { status: 'running' });
@@ -3773,11 +3926,16 @@ function App() {
       // destination-independent, so re-running it per format wasted an AI call
       // each time AND (for unknown sources with no static parser) let each format
       // fall to a JSON-serde fallback that scored 0. buildStagedPipeline reuses
-      // these as the top extraction candidate for every format.
+      // these as the top extraction candidate for every format. With no
+      // `guidance` given, resolveParseFunctions adds complexityGuidance itself for
+      // a compound/complex sample (spec 293), so this first AI call is guided.
       let expPreparedFns: any[] | undefined;
+      let expPreparedParseExamples: ParseExamplesUse | undefined;
       try {
         const parse = await resolveParseFunctions({ sourcetype, sampleEvents: state.sampleEvents, log: xlog, model: loadQualitySettings().normalModel, sourceMode: state.sourceMode, sanitised: state.sampleSanitised });
         expPreparedFns = parse.aiParseFns?.functions;
+        // The reference parsers that parse was asked with (spec 295) → parse_examples.
+        expPreparedParseExamples = parse.parseExamples;
       } catch { /* known sources / no sample → builder resolves per format as before */ }
       // Extraction is destination-independent WITHIN an extraction class (mapped
       // schema vs raw/json — Hard Rule 10). Cache the first successful extraction
@@ -3788,6 +3946,7 @@ function App() {
       const extractionClassOf = (f: string): 'mapped' | 'raw' =>
         ['json', 'manual', 'raw', 'raw_fields', 'passthrough', 'splunk_csv', ''].includes(flowBuildFormat(f)) ? 'raw' : 'mapped';
       let firstBuilt = false;
+      let sharedSampleUploaded = false;
       for (let fi = 0; fi < allFormats.length; fi++) {
         const fmt = allFormats[fi];
         const plId = getPipelineId(sourcetype, fmt);
@@ -3803,13 +3962,26 @@ function App() {
         const built = await buildStagedPipeline({
           sourcetype, destFormat: buildFmt, sampleEvents: state.sampleEvents, group, packId, pipelineId: plId,
           packageJson: expPackageJson, reductionToggles: buildToggles, thresholds: thr, shareOn, satisfied: SATISFIED,
-          origin: 'create', mode: firstBuilt ? 'add-pipeline' : 'new', preparedParseFns: expPreparedFns,
-          // Single sourcetype across all formats → the first pipeline uploads the
-          // shared `<sourcetype>_sample.log`; siblings reference it, don't re-upload.
-          uploadSample: !firstBuilt,
+          origin: 'create', mode: firstBuilt ? 'add-pipeline' : 'new', preparedParseFns: expPreparedFns, preparedParseExamples: expPreparedParseExamples,
+          // Single sourcetype across all formats → the first pipeline that uses the
+          // shared `<sourcetype>_sample.log` uploads it; siblings reference it, don't
+          // re-upload. A Custom Parser pipeline uploads its OWN sample (vendor lines +
+          // test cases, stagedSampleName) and never counts as the shared upload.
+          uploadSample: !sharedSampleUploaded,
           // The destination this pipeline feeds (`splunk_raw` builds as
           // passthrough) — selects the Splunk host/source/sourcetype contract.
           destinationKey: fmt,
+          // Splunk TA ("Splunk parses"): the chosen TA sourcetype + the edited index;
+          // the README lists the TA's index-time keys (read by the builder only for splunk_ta).
+          // NG SIEM Custom Parser: routing hints, destination_test events, the pack's
+          // parser file and the score-event counts (read by the builder only for nextgen_parser).
+          ...flowDestinationBuildOpts(state),
+          // Spec 299: every card's `_usage_optimized` pipeline rides on that card's first deploy, 'new'
+          // or 'add-pipeline' ({} unless verified). The README is written once, on pack creation, so it
+          // carries the section of every card of the pack, not only the pack-creating one.
+          usageFields: (id, conf) => usageDeployFields({ ...state, destFormat: fmt as typeof state.destFormat }, sourcetype, id, conf),
+          usageReadme: (id, readme) => withPackUsageReadme(readme, state, sourcetype,
+            allFormats.map(f => ({ destFormat: f, pipelineId: f === fmt ? id : getPipelineId(sourcetype, f) }))),
           preparedExtraction: expPreparedExtraction, allFormats, allowCode: allowCodeFunctions, cimModel: state.cimModel, log: xlog, logScore: maybeLogScore, onStage,
           sampleSourceMode: state.sourceMode,
           sampleSanitised: state.sampleSanitised,
@@ -3826,6 +3998,8 @@ function App() {
           xlog(`⚠ ${fmt} produced no pipeline — skipped.`); setLive(fi, { state: 'skipped' }); continue;
         }
         firstBuilt = true;
+        const builtSampleName = built.sampleName || getSampleName(sourcetype);
+        if (builtSampleName === getSampleName(sourcetype)) sharedSampleUploaded = true;
         // A stage the builder never reported (nothing to do for this format) ends as n/a, not "running".
         setLive(fi, { state: 'done', stages: live[fi].stages.map(st => (st.status === 'running' || st.status === 'pending' ? { ...st, status: 'skipped' } : st)) });
         // Cache this format's extraction for reuse by later formats of the same
@@ -3834,7 +4008,16 @@ function App() {
           const cls = built.extractionForReuse.extractionClass;
           if (!expExtractionByClass.has(cls)) expExtractionByClass.set(cls, built.extractionForReuse);
         }
-        deployed.push({ pipelineId: plId, destFormat: buildFmt, sourcetype, packId, workerGroup: group, sampleName: getSampleName(sourcetype) });
+        // The scorer's format, not the build format: splunk_ta builds as passthrough
+        // but must reach scoreAuthoritative as splunk_ta (capSplunkTa).
+        deployed.push({ pipelineId: plId, destFormat: flowScoreFormat(fmt), sourcetype, packId, workerGroup: group, sampleName: builtSampleName });
+        // Spec 299: score every card's `_usage_optimized` pipeline too (whichever format created the
+        // pack), with its verified decision. A verified decision is exactly when usageFields returned a
+        // non-empty `{ usageOptimized }`.
+        const stagedOpt = usageOptimizedDeployedRef(deployed[deployed.length - 1],
+          { usageOptimized: { pipelineId: usageOptimizedPipelineId(plId) } },
+          usageDecisionFor({ ...state, destFormat: fmt as typeof state.destFormat }, sourcetype));
+        if (stagedOpt) deployed.push(stagedOpt);
         perFormat.push({ format: fmt, pipelineId: plId, stages: results.map(s => ({ ...s })) });
       }
       if (!firstBuilt) { setExpError('No pipeline could be built.'); setStep(packMode === 'flow' ? 'destination' : 'experiment-setup'); return; }
@@ -3872,10 +4055,53 @@ function App() {
         await commitDeploy(group, `Deploy 3-stage pack ${packId}`);
         xlog(`✓ Pack ${packId} deployed on ${group} (${deployed.length} pipeline${deployed.length > 1 ? 's' : ''}).`);
         setExpDeploy({ ok: true, at: Date.now() });
+        if (packMode === 'flow') saveLastDeployTarget(group);
       } catch (e) {
         const m = e instanceof Error ? e.message : 'unknown';
         xlog(`⚠ Final deploy failed: ${m} — pack is built; redeploy the group in Cribl.`);
         setExpDeploy({ ok: false, at: Date.now(), message: m });
+      }
+      // Splunk TA pipelines: the staged builder grades a raw copy N/A, so the TA
+      // cap would never run. Score each one live, SCORE ONLY (a raw copy is never
+      // AI-repaired), with the TA: runPostDeployQuality → repairQuality →
+      // scoreLivePipeline → measureAuthoritative → scoreAuthoritative (capSplunkTa).
+      // Runs AFTER the one commit and never repairs, so catching here cannot let
+      // an unresolved candidate through to a commit.
+      for (const taDp of deployed.filter(d => d.destFormat === 'splunk_ta')) {
+        try {
+          await runPostDeployQuality(taDp, {
+            golden: false,
+            sourceMode: state.sourceMode,
+            ...splunkTaScoreContext(taDp.destFormat, state.splunkTa),
+            startTime: runStart,
+            log: xlog,
+            repairQuality: args => repairQuality({ ...args, dryRun: true }),
+            logScore: maybeLogScore,
+            loadSettings: loadQualitySettings,
+          });
+        } catch (e) {
+          xlog(`⚠ ${taDp.pipelineId} — TA scoring failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      // NG SIEM Custom Parser pipelines: same live, SCORE-ONLY pass, with the
+      // wizard's parser, so scoreAuthoritative applies capNgsiemParser (lower-only,
+      // the 55 cap when most events fail) and the score event carries
+      // dest_contract 'ngsiem_parser' + the parser's test counts (counts only).
+      for (const parserDp of deployed.filter(d => d.destFormat === NGSIEM_PARSER_FORMAT)) {
+        try {
+          await runPostDeployQuality(parserDp, {
+            golden: false,
+            sourceMode: state.sourceMode,
+            ...ngsiemParserScoreContext(parserDp.destFormat, state.ngsiemParser),
+            startTime: runStart,
+            log: xlog,
+            repairQuality: args => repairQuality({ ...args, dryRun: true }),
+            logScore: maybeLogScore,
+            loadSettings: loadQualitySettings,
+          });
+        } catch (e) {
+          xlog(`⚠ ${parserDp.pipelineId} — parser scoring failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
       setExpPhase('done');
       xlog('✓ 3-stage experiment complete.');
@@ -4013,17 +4239,10 @@ function App() {
   // Auto-repair XML events that were incorrectly broken on newlines instead of
   // <Event> boundaries (Windows Event Log XML has newlines inside ScriptBlockText).
   const repairXmlEventBreaking = (content: string): string => {
-    if (!content.includes('<Event')) return content;
-    const lines = content.split('\n');
-    const eventStarts = lines.filter(l => /^\s*<Event[\s>]/.test(l)).length;
-    if (eventStarts < 2 || eventStarts >= lines.length * 0.5) return content;
-    const concatenated = lines.join('');
-    const events = concatenated.split(/(?=<Event[\s>])/).filter(e => e.trim());
-    if (events.length >= eventStarts) {
-      setSampleRepairNotice(`XML event boundaries repaired: ${lines.length} line fragments reassembled into ${events.length} complete events.`);
-      return events.join('\n');
-    }
-    return content;
+    const repaired = pureRepairXmlEventBreaking(content);
+    const notice = xmlRepairNotice(content, repaired);
+    if (notice) setSampleRepairNotice(notice);
+    return repaired;
   };
 
   // Shared sample-file reader used by both the file <input> and the drag-drop
@@ -4033,26 +4252,17 @@ function App() {
     setSampleRepairNotice('');
     const reader = new FileReader();
     reader.onload = () => {
-      let content = reader.result as string;
-      // If the file is a JSON array, extract _raw from each event
-      const trimmed = content.trim();
-      if (trimmed.startsWith('[')) {
-        try {
-          const arr = JSON.parse(trimmed);
-          if (Array.isArray(arr) && arr.length > 0) {
-            content = arr.map((evt: any) => {
-              if (typeof evt === 'string') return evt;
-              if (evt._raw) return evt._raw;
-              return JSON.stringify(evt);
-            }).join('\n');
-          }
-        } catch { /* not valid JSON array, use as-is */ }
-      }
-      content = repairXmlEventBreaking(content);
+      const fileText = reader.result as string;
+      // JSON array → one _raw per event, then XML events re-broken on <Event (src/sample-io.ts).
+      const content = normalizeSampleText(fileText);
+      const repairNotice = xmlRepairNotice(unwrapJsonArraySample(fileText), content);
+      if (repairNotice) setSampleRepairNotice(repairNotice);
       // A file dropped on the Source step's paste box is an upload too (build 996), and
       // the sanitise banner keys on the mode, so it is set here, not by the caller.
       setSourcetypeFilter('');
       setDetectedSourcetype('');
+      setOverrideDraft('');
+      setLastOverrideCommit(null);
       setExistingSampleLabel('');
       update({ sourceMode: 'upload' as SourceMode, sampleEvents: content });
       // Explicit rather than read from state: this runs in the same tick as the update
@@ -4436,6 +4646,8 @@ function App() {
   const detectSourcetype = async (events: string, opts: { sourceMode?: string; sanitised?: boolean } = {}) => {
     setDetecting(true);
     setDetectedSourcetype('');
+    setOverrideDraft('');
+    setLastOverrideCommit(null);
     setDetectConfidence('');
     setDetectReason('');
 
@@ -4463,108 +4675,17 @@ function App() {
       }
     };
 
-    // Tier 0 — format first. A CEF sample (bare or syslog-framed) names its own
-    // source in the header, so the vendor is READ, never guessed from extension
-    // keys by a vendor datatype regex (framed Infoblox CEF used to match the
-    // VMware NSX syslog parser at 100%). `recognizeCefSource` adopts the vendor's
-    // sourcetype only where its parser reads CEF (FortiGate, Check Point); every
-    // other vendor builds as generic `cef`.
-    try {
-      const cefSource = recognizeCefSource(events);
-      if (cefSource) {
-        adopt(cefSource.sourcetype, 'high', `Recognised locally: ${cefSource.reason}`);
-        setDetecting(false);
-        return;
-      }
-    } catch { /* a local recogniser fault must not stop the AI path below */ }
-
-    // Tier 1 — offline. `matchDatatypeParserBySample` only answers above a high bar, so a
-    // result here is a parser that clearly fits this content rather than a best guess.
-    try {
-      const match = matchDatatypeParserBySample(events);
-      if (match) {
-        const rec = recognizeSourcetype(match.parserKey);
-        const name = rec.canonical || match.parserKey;
-        const fmt = describeSampleFormat(events);
-        adopt(name,
-          match.confidence >= 0.9 ? 'high' : match.confidence >= 0.75 ? 'medium' : 'low',
-          `Recognised locally: the ${fmt.label} content matches the ${match.parserKey} parser (${match.method} match, ${Math.round(match.confidence * 100)}%). No data left your browser.`);
-        setDetecting(false);
-        return;
-      }
-    } catch { /* a local recogniser fault must not stop the AI path below */ }
-
-    // Tier 1b — offline JSON key signature. Every JSON datatype parser is a bare
-    // `json` serde declaring only fields:["_raw"], so Tier 1's field-overlap signal
-    // can never name a SPECIFIC JSON source: an O365 Unified Audit Log fell through
-    // to the AI gate below and, for real estate events, stopped at "not recognised".
-    // This names well-known JSON feeds from their top-level keys, still 100% offline.
-    try {
-      const sig = matchJsonSignature(events);
-      if (sig) {
-        const rec = recognizeSourcetype(sig.sourcetype);
-        adopt(rec.canonical || sig.sourcetype, 'high',
-          `Recognised locally: ${sig.description} — identified by its JSON key signature (${sig.matched.join(', ')}). No data left your browser.`);
-        setDetecting(false);
-        return;
-      }
-    } catch { /* a local recogniser fault must not stop the AI path below */ }
-
-    // Tier 1b' — offline Windows Event XML. Its attributes fingerprint as kvp keys
-    // that are the same on every channel, so Tier 1 cannot name it; the `<Channel>`
-    // can. Without this a worker-group Windows sample waited 3-4 s on the AI.
-    try {
-      const win = matchWindowsEventXml(events);
-      if (win) {
-        adopt(win.sourcetype, win.share >= 0.8 ? 'high' : 'medium',
-          `Recognised locally: ${win.description} (${Math.round(win.share * 100)}% of the events). No data left your browser.`);
-        setDetecting(false);
-        return;
-      }
-    } catch { /* a local recogniser fault must not stop the AI path below */ }
-
-    // Tier 1c — offline distinctive-signature match. Some golden sources
-    // fingerprint as keyless `unstructured` (so Tier 1's field/regex-parser
-    // signals can't name them) yet carry a raw marker unique enough to identify
-    // on sight — the SAP SAL binary TLV export is the case: its file is usually
-    // named only by a numeric timestamp, so it reached the AI gate and stopped
-    // at "not recognised". Adopts only on an unambiguous single match.
-    try {
-      const golden = matchGoldenSourceBySample(events);
-      if (golden) {
-        const rec = recognizeSourcetype(golden.sourcetype);
-        adopt(rec.canonical || golden.sourcetype, 'high',
-          `Recognised locally: ${golden.description} — identified by its distinctive raw signature. No data left your browser.`);
-        setDetecting(false);
-        return;
-      }
-    } catch { /* a local recogniser fault must not stop the AI path below */ }
-
-    // Tier 2 — the model. Only for data that is allowed to reach it.
-    const sourceMode = opts.sourceMode ?? state.sourceMode;
-    const sanitised = opts.sanitised ?? state.sampleSanitised;
-    if (loadQualitySettings().requireSanitisedSamples && sampleNeedsSanitising(sourceMode) && events.trim() && !sanitised) {
-      setDetectReason('Not recognised locally, and these are real events from your estate — so they were NOT sent to the AI provider for identification. Sanitise the sample below (it happens in your browser), then press “Detect sourcetype”. You can also just type or pick the sourcetype.');
-      setDetectConfidence('none');
-      setDetecting(false);
-      return;
-    }
-
-    try {
-      const data = await detectSourcetypeApi(events);
-      if (data.sourcetype) {
-        adopt(data.sourcetype, data.confidence || 'medium', data.reason || '');
-      } else {
-        // No sourcetype came back. Distinguish "AI unavailable" (Tailscale down,
-        // AI not configured, backend error) from a genuine no-match so the user
-        // isn't left thinking a valid file was unrecognized. The API surfaces
-        // this via confidence 'none' + a reason string.
-        setDetectReason(data.reason || 'Sourcetype could not be auto-detected.');
-      }
-    } catch (err) {
-      // Don't swallow — show why so an AI-unreachable moment isn't mistaken for
-      // an unrecognized file.
-      setDetectReason(`Detection failed: ${err instanceof Error ? err.message : 'unknown error'}`);
+    // The tiers (CEF header first, the offline recognisers, then the model behind
+    // the "Require sanitised samples" gate) live in ONE shared detector, which the
+    // demo sample popup (DemoSampleModal) calls too — never re-fork them here.
+    const r = await detectSourcetypeFromSample(events, {
+      sourceMode: opts.sourceMode ?? state.sourceMode,
+      sanitised: !!(opts.sanitised ?? state.sampleSanitised),
+    });
+    if (r.sourcetype) adopt(r.sourcetype, r.confidence, r.reason);
+    else {
+      setDetectReason(r.reason);
+      if (r.confidence) setDetectConfidence(r.confidence);
     }
     setDetecting(false);
   };
@@ -4598,7 +4719,34 @@ function App() {
   const packId = toKebab(state.packName);
 
   const canProceedName = state.packName.trim().length > 0;
-  const canProceedSource = state.sampleEvents.trim().length > 0 && effectiveSourcetype.trim().length > 0 && !samplesLoading;
+  // Synchronous commit of the typed override draft (Use this / Enter). No AI call.
+  const commitOverride = () => commitOverrideName(overrideDraft);
+  const commitOverrideName = (typed: string) => {
+    const result = commitSourcetypeOverride(typed, detectedSourcetype);
+    if (!result) return;
+    sourcetypeSelectionOrigin.current = result.isDetected ? 'auto' : 'user';
+    if (SOURCETYPES.find(s => s.value === result.canonical)) {
+      setSourcetype(result.canonical);
+      setIsCustomSourcetype(false);
+    } else {
+      setCustomSourcetype(result.canonical);
+      setIsCustomSourcetype(true);
+    }
+    setReductionToggles({});
+    applyRecognition(result.canonical);
+    setLastOverrideCommit(result);
+    setOverrideDraft('');
+  };
+
+  const overrideCardView = sourcetypeCardView({
+    detected: detectedSourcetype,
+    confidence: detectConfidence,
+    reason: detectReason,
+    active: effectiveSourcetype,
+    draft: overrideDraft,
+  });
+  const canProceedSource = state.sampleEvents.trim().length > 0 && effectiveSourcetype.trim().length > 0 && !samplesLoading
+    && !(detectedSourcetype && overrideCardView.pendingDraft);
 
   // ── Source step: ONE search over every source the app can start a pack from ──
   // The curated tiles, the supported catalog and every sourcetype with real
@@ -4746,9 +4894,18 @@ function App() {
         // Content recognition is allowed to suggest the sourcetype earlier, but
         // once selected it must not silently replace this source contract.
         addStep('parse', `Step 1 — extracting fields from ${effectiveSourcetype} source...`);
+        // Reference parsers (spec 295): the AI call is decided, the privacy guard
+        // above passed and no recipe replayed. Off = no lookup, no line, same call.
+        let parseExamples = '';
+        if (neighbourExamplesEnabled()) {
+          const nb = await neighbourParseExamples(effectiveSourcetype, state.sampleEvents);
+          parseExamples = nb.prompt;
+          addStep('parse:examples', neighbourLogLine(nb));
+        }
+        const parseExtra: [] | [undefined, undefined, string] = parseExamples ? [undefined, undefined, parseExamples] : [];
         const parseFns = await aiParse(effectiveSourcetype, sampleSnippet, (step) => {
           if (step === 'done') addStep('parse', 'Parse functions generated.');
-        });
+        }, ...parseExtra);
         if (parseFns && parseFns.functions && parseFns.functions.length > 0) {
           setAiParseFns(parseFns);
           addStep('parse', `${parseFns.functions.length} parse function(s) generated — extracts: ${extractParsedFieldNames(parseFns).slice(0, 8).join(', ')}…`);
@@ -6217,6 +6374,8 @@ function App() {
       const res = await repairQuality({
         workerGroup, packId, pipelineId: r.row.pipeline_name,
         sourcetype: st, destFormat: destFmt, sampleName: getSampleName(st),
+        // A batch row has no TA of its own: the wizard's TA belongs to another pack. No TA → the scorer says 'not applied'.
+        ...(destFmt === 'splunk_ta' ? { splunkTa: null } : {}),
         onProgress: (m) => patchRow(i, { message: m }),
       });
       if (res?.unresolved) {
@@ -6254,7 +6413,8 @@ function App() {
         sourcetype: canonicalizeSourcetype(r.row.sourcetype), destFormat: r.row.dest_format,
         sampleName: getSampleName(canonicalizeSourcetype(r.row.sourcetype)),
       });
-      if (raw) patchRow(i, { report: applyDeterministicScore(raw) as unknown as PreDeployResult });
+      // A batch row is built without usage optimization: no decision, the plain raw-fidelity rule.
+      if (raw) patchRow(i, { report: applyDeterministicScore(raw, undefined, { pipelineId: r.row.pipeline_name, decision: null }) as unknown as PreDeployResult });
     } catch { /* report stays unavailable */ }
     finally { markRowFree(i); }
   };
@@ -6561,6 +6721,9 @@ function App() {
       aiParseFunctions: AiParseFunctions | null;
       parsedFieldNames: string[];
       referenceLookups: Awaited<ReturnType<typeof fetchReferenceLookups>>;
+      // The reference parsers the AI parse above was asked with (spec 295), cached
+      // beside it so every row reusing this extraction reports parse_examples.
+      parseExamples?: ParseExamplesUse;
     };
     const samplePreparationCache = createAsyncCache<string, PreparedSample>();
     const extractionPreparationCache = createAsyncCache<string, Omit<PreparedSource, keyof PreparedSample>>();
@@ -6775,6 +6938,7 @@ function App() {
           aiParseFunctions: parseResult.aiParseFns,
           parsedFieldNames: parseResult.parsedFieldNames,
           referenceLookups,
+          ...(parseResult.parseExamples ? { parseExamples: parseResult.parseExamples } : {}),
         };
       });
       if (cached.reused) log(`Reusing prepared ${sourcetype} extraction and lookups.`);
@@ -6812,6 +6976,8 @@ function App() {
                 workerGroup, packId, pipelineId: row.pipeline_name,
                 sourcetype: canonicalSourcetype, destFormat: row.dest_format,
                 sampleName: getSampleName(canonicalSourcetype),
+                // A batch row has no TA of its own: the wizard's TA belongs to another pack. No TA → the scorer says 'not applied'.
+                ...(row.dest_format === 'splunk_ta' ? { splunkTa: null } : {}),
                 // A commit is per WORKER GROUP: this row committing for itself
                 // would deploy every other row's work too — including a
                 // candidate another row stranded. The run owns the commit.
@@ -6862,6 +7028,8 @@ function App() {
                 workerGroup, packId, pipelineId: row.pipeline_name,
                 sourcetype: canonicalSourcetype, destFormat: row.dest_format,
                 sampleName: getSampleName(canonicalSourcetype),
+                // A batch row has no TA of its own: the wizard's TA belongs to another pack. No TA → the scorer says 'not applied'.
+                ...(row.dest_format === 'splunk_ta' ? { splunkTa: null } : {}),
                 // READ-ONLY, at any score. Not a threshold nothing can reach —
                 // that ran the full repair loop on a pack the operator asked
                 // only to measure (see repairQuality's dryRun).
@@ -7011,6 +7179,7 @@ function App() {
           reductionToggles: { drop_noise: false, remove_null_fields: true, compact_output: false, field_cleanup: true },
           thresholds: batchThresholds, shareOn: batchShareOn, mode, routeFilter, origin: 'batch', cimModel: batchCimModel, log: batchLog, logScore: maybeLogScore,
           preparedParseFns: prepared.aiParseFunctions?.functions,
+          preparedParseExamples: prepared.parseExamples,
           sampleTier: prepared.sampleTier, sampleReason: prepared.sampleReason, prepareMs: prepared.prepMs,
           sampleSourceMode: rowSourceMode,
           sampleSanitised: row.sampleSanitised,
@@ -7194,7 +7363,7 @@ function App() {
     if (d.selectedGroup && d.selectedPackId) {
       void listPackPipelines(d.selectedGroup, d.selectedPackId).then(setPackPipelines).catch(() => setPackPipelines([]));
     }
-    setStep(d.step as Step);
+    setStep(wizardResumeStep(d.packMode, d.step) as Step);
     if (d.interruptedOnBusy) {
       setWizardDraftNotice('The build was interrupted — review your choices and start the build again.');
     } else {
@@ -7528,7 +7697,8 @@ function App() {
             setValidationError('Validation unavailable — configure AI in Settings, or run the dev backend.');
             break;
           }
-          schemaResults[dp.pipelineId] = applyDeterministicScore(report);
+          // Spec 299: the scored pipeline + its decision (set only on a `_usage_optimized` entry).
+          schemaResults[dp.pipelineId] = applyDeterministicScore(report, undefined, { pipelineId: dp.pipelineId, decision: dp.usageDecision });
           setValidationReports({ ...schemaResults });
         } catch (err: unknown) {
           schemaResults[dp.pipelineId] = null;
@@ -7587,7 +7757,7 @@ function App() {
               sampleName: dp.sampleName,
             });
             if (!fresh) break; // validation unavailable — stop this pipeline
-            const scored = applyDeterministicScore(fresh);
+            const scored = applyDeterministicScore(fresh, undefined, { pipelineId: dp.pipelineId, decision: dp.usageDecision });
             // Keep the better report; stop if a round didn't improve the score.
             const improved = scored.score > bestScore;
             if (scored.score >= bestScore) { reports[dp.pipelineId] = scored; bestScore = scored.score; }
@@ -7742,6 +7912,7 @@ function App() {
     optimizeSample: !!optimizeGoals.sample,
     batchBackground,
     demoCleanup: step === 'demo-cleanup' || step === 'demo-cleanup-done',
+    usageReads: usageStepApplies(state),
   });
   const currentStepLabel = wizardStepList.find(w => w[0] === step)?.[1] || '';
   // A background batch keeps running server-side, so leaving its status screen is safe.
@@ -7882,7 +8053,7 @@ function App() {
       setPackMode(m);
       if (m === 'add-pipeline') setAddImproveAction(opts?.improve ?? null);
       if (m === 'batch') setBatchBackground(!!opts?.background);
-      setStep(m === 'batch' ? 'batch-upload' : m === 'demo' ? 'demo-group' : m === 'goatpedia' ? 'goatpedia' : 'select-group');
+      setStep(firstStep(m) as Step);
     });
   };
   // Batch create stops here when a run is still open, before any file or group
@@ -7927,6 +8098,12 @@ function App() {
     }
     if (toolPage || step === 'mode' || packMode !== action.mode) return false;
     return action.improve ? addImproveAction === action.improve : true;
+  };
+  // A Lite-off item explains itself instead of starting.
+  const runRailItem = (item: RailJourneyAction) => {
+    const off = liteOffReason(item.liteOff);
+    if (off) { setLiteNote(off); return; }
+    runRailAction(item.action);
   };
 
 
@@ -8087,6 +8264,17 @@ function App() {
                 </p>
               </div>
 
+              <div className="field-group">
+                <label className="field-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <input type="checkbox" checked={!!qForm.neighbourExamples} style={{ width: 'auto' }}
+                    onChange={e => setQForm({ ...qForm, neighbourExamples: e.target.checked })} />
+                  Give the AI verified parsers from similar sources (experimental)
+                </label>
+                <p className="field-hint" style={{ marginTop: 4 }}>
+                  For a sourcetype with no built-in parser, the AI sees up to 3 verified extraction pipelines from sources whose fields look the same. Only the public bundled goldens are used.
+                </p>
+              </div>
+
               {(scoreLogTally.logged > 0 || scoreLogTally.dropped > 0) && (
               <p style={{ margin: '0 0 12px', fontSize: 12 }}>
                 <strong>This session: </strong>
@@ -8121,6 +8309,8 @@ function App() {
               </div>
       </>);
       else if (t === 'goldens') pane = (<>
+              {liteOffReason('goldens') && <p className="pg-lite-note" role="note">🔒 {liteOffReason('goldens')}</p>}
+              <fieldset className={`pg-lite-fieldset${LITE ? ' pg-lite-off' : ''}`} disabled={LITE} title={liteOffReason('goldens') ?? undefined}>
               <h4 className="tp-sec">Shared golden knowledge</h4>
               <p className="field-hint" style={{ marginTop: 0 }}>
                 {getRunMode() === 'iframe'
@@ -8271,6 +8461,7 @@ function App() {
                 </div>
               )}
               {vendorImportMsg && <div className={`ai-banner ${vendorImportMsg.tone === 'ok' ? 'ai-banner-ok' : 'ai-banner-error'}`} role={vendorImportMsg.tone === 'ok' ? 'status' : 'alert'}><span>{vendorImportMsg.text}</span><button onClick={() => setVendorImportMsg(null)} aria-label="Dismiss">✕</button></div>}
+              </fieldset>
       </>);
     } else {
       const t: SamplesTab = toolPage.tab;
@@ -8664,6 +8855,7 @@ function App() {
       scores: { extraction: stageScore(ext), mapping: stageScore(map), optimization: stageScore(opt) },
       extractionReason: ext?.reasons?.[0],
       mappingReason: map?.reasons?.[0],
+      ...(opt?.decidesOverall && opt.reasons?.length ? { overallReasons: opt.reasons } : {}),
       rawLine: typeof rawLine === 'string' ? rawLine : String(rawLine ?? ''),
       extractedFields, mappings, droppedFields, addedFields, unmappedRideAlong,
       outputEvent, formatValid: conf.valid, formatNote: conf.note,
@@ -8911,13 +9103,14 @@ function App() {
               <div className="pg-hero-main">
                 <img src={goatImg} alt="Cribl Goat" className="pg-hero-goat" />
                 <div>
-                  <h1 className="pg-hero-title">360 Workbench</h1>
+                  <h1 className="pg-hero-title">{LITE ? '360 Workbench Lite' : '360 Workbench'}</h1>
+                  <p className="pg-hero-build">build {BUILD_NUMBER}</p>
                   <p className="pg-hero-sub">From first look to deployable pack: onboard any data source into Cribl.</p>
                 </div>
               </div>
               <ul className="pg-hero-flow" aria-label="Onboarding journey">
                 {HERO_FLOW.filter(s => !s.whiteboard || wbDemosOn).map(s => (
-                  <li key={s.id}>
+                  <li key={s.id} {...(liteOffReason(s.liteOff) ? { className: 'pg-lite-off', title: liteOffReason(s.liteOff)! } : {})}>
                     <span className="ico" aria-hidden="true">{s.icon}</span>
                     <b>{s.label}</b>
                   </li>
@@ -8955,8 +9148,9 @@ function App() {
                   </div>
                   <p className="pg-home-ex">“{j.example}”</p>
                   {j.actions.map(item => (
-                    <button key={item.id} type="button" className="pg-home-act" disabled={railLocked && item.action.kind === 'mode'}
-                      onClick={() => runRailAction(item.action)}>
+                    <button key={item.id} type="button" className={`pg-home-act${liteOffReason(item.liteOff) ? ' pg-lite-off' : ''}`} disabled={railLocked && item.action.kind === 'mode'}
+                      aria-disabled={liteOffReason(item.liteOff) ? true : undefined} title={liteOffReason(item.liteOff) ?? undefined}
+                      onClick={() => runRailItem(item)}>
                       <span><b>{item.label}</b>{item.hint && <span>{item.hint}</span>}</span>
                       <span className="go" aria-hidden="true">→</span>
                     </button>
@@ -9443,6 +9637,8 @@ function App() {
               <button
                 disabled={!addImproveAction || packPipelinesLoading}
                 onClick={async () => {
+                  // Adding to / improving this pack: reuse the TA it keeps, without asking.
+                  void reusePackTa(selectedPackId);
                   if (addImproveAction === 'add') {
                     setStep('source');
                     return;
@@ -9869,7 +10065,11 @@ function App() {
             </div>
             <StepNav>
               <button className="back" onClick={() => setStep('select-group')}>Back</button>
-              <button disabled={!canProceedName} onClick={() => setStep(packMode === 'post-process' ? 'pp-formats' : 'source')}>{nameConflict ? 'Continue (overwrite)' : packMode === 'post-process' ? 'Next: Formats' : 'Next: Source Data'}</button>
+              <button disabled={!canProceedName} onClick={() => {
+                // Overwriting an existing pack is a rebuild: reuse the TA it keeps, without asking.
+                if (nameConflict) void reusePackTa(packId);
+                setStep(packMode === 'post-process' ? 'pp-formats' : 'source');
+              }}>{nameConflict ? 'Continue (overwrite)' : packMode === 'post-process' ? 'Next: Formats' : 'Next: Source Data'}</button>
             </StepNav>
           </div>
         );
@@ -9995,6 +10195,27 @@ function App() {
           (s.packName || '').toLowerCase().includes(sampleSearchFilter.toLowerCase())
         );
         const activeWorkerGroup = selectedGroup || state.workerGroup;
+        // Spec 362 F: Build pack flow has no Group step, so the sample tiles pick the
+        // group inline (through onFlowGroup, which also pre-fills the deploy target).
+        const flowNoGroup = packMode === 'flow' && !activeWorkerGroup;
+        const sampleGroupSelect = (
+          <>
+            <select className="own-way-group" aria-label="Worker group for samples" value=""
+              onChange={(e) => { if (e.target.value) onFlowGroup(e.target.value); }}>
+              <option value="">{workerGroups.length === 0 && !groupsLoaded && !groupsError ? 'Loading worker groups…' : 'Choose a worker group…'}</option>
+              {workerGroups.map(g => <option key={g.id} value={g.id}>{g.name || g.id}</option>)}
+            </select>
+            {workerGroups.length === 0 && groupsError && (
+              <small className="own-way-block" role="alert">
+                Could not load worker groups: {groupsError}{' '}
+                <button type="button" className="pk-link" onClick={retryFlowGroups}>Retry</button>
+              </small>
+            )}
+          </>
+        );
+        const liveCaptureBlock = packMode === 'flow' && activeWorkerGroup
+          ? captureBlock({ group: activeWorkerGroup, health: workerHealthLoaded ? workerHealth : null })
+          : null;
 
         // ONE search box over every known source (source-search.ts). An unknown name
         // always gets a "Generate an AI sample" row, so nothing needs a Custom tile.
@@ -10016,6 +10237,8 @@ function App() {
           if (state.sourceMode !== 'ai-generate') {
             update({ sourceMode: 'ai-generate' as SourceMode, sampleEvents: '' });
             setDetectedSourcetype('');
+            setOverrideDraft('');
+            setLastOverrideCommit(null);
             setExistingSampleLabel('');
           }
           // Tiles keep their own path (non-custom sourcetype); everything else is the
@@ -10039,6 +10262,8 @@ function App() {
           setSourcetypeFilter('');
           update({ sourceMode: mode, sampleEvents: '' });
           setDetectedSourcetype('');
+          setOverrideDraft('');
+          setLastOverrideCommit(null);
           setExistingSampleLabel('');
           if (mode === 'live-capture') setCaptureFilter('true');
           if (mode === 'existing' && activeWorkerGroup) void fetchExistingSamples();
@@ -10084,6 +10309,8 @@ function App() {
           setError('');
           setSourcetypeFilter('');
           setDetectedSourcetype('');
+          setOverrideDraft('');
+          setLastOverrideCommit(null);
           setExistingSampleLabel('');
           update({ sourceMode: 'paste' as SourceMode, sampleEvents: v });
         };
@@ -10221,12 +10448,16 @@ function App() {
                   )}
                   {detectedSourcetype && !detecting && (
                     <div className="ai-generate-options">
-                      <label>Detected sourcetype</label>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
-                        <code style={{ fontSize: 15, fontWeight: 600, padding: '4px 10px', background: '#e6fafa', borderRadius: 4 }}>{detectedSourcetype}</code>
-                        <span className={`type-badge type-${detectConfidence === 'high' ? 'stream' : detectConfidence === 'medium' ? 'edge' : 'outpost'}`}>{detectConfidence} confidence</span>
+                      {/* Heading is "Detected sourcetype" until overridden (sourcetypeCardView). */}
+                      <label>{overrideCardView.heading}</label>
+                      <div aria-live="polite" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+                        <code style={{ fontSize: 15, fontWeight: 600, padding: '4px 10px', background: '#e6fafa', borderRadius: 4 }}>{overrideCardView.name}</code>
+                        <span className={`type-badge type-${overrideCardView.badge.kind === 'user' ? 'user-choice' : detectConfidence === 'high' ? 'stream' : detectConfidence === 'medium' ? 'edge' : 'outpost'}`}>{overrideCardView.badge.text}</span>
                       </div>
-                      {detectReason && <p className="gen-tier-note" style={{ marginTop: 0, marginBottom: 12 }}>{detectReason}</p>}
+                      {overrideCardView.note && <p className="gen-tier-note" style={{ marginTop: 0, marginBottom: 12 }}>{overrideCardView.note}</p>}
+                      {overrideCardView.overridden && (
+                        <button className="btn-secondary" style={{ marginBottom: 12 }} onClick={() => commitOverrideName(detectedSourcetype)}>Use detected</button>
+                      )}
                       {/* Detection already set this as the active sourcetype (canProceedSource
                           is satisfied) — so there is no "Confirm" to press. This row only exists
                           to OVERRIDE it: type a different name and "Use this" commits the change. */}
@@ -10235,18 +10466,25 @@ function App() {
                         <div className="custom-input-inline">
                           <input
                             type="text"
-                            value={isCustomSourcetype ? customSourcetype : sourcetype}
-                            onChange={(e) => { sourcetypeSelectionOrigin.current = 'user'; setCustomSourcetype(e.target.value); setIsCustomSourcetype(true); }}
+                            value={overrideDraft}
+                            onChange={(e) => setOverrideDraft(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitOverride(); } }}
                             placeholder="Override sourcetype..."
                           />
                           <button
                             className="confirm-btn"
-                            disabled={!(isCustomSourcetype ? customSourcetype.trim() : sourcetype)}
-                            onClick={() => { sourcetypeSelectionOrigin.current = 'user'; setReductionToggles({}); }}
+                            disabled={!overrideDraft.trim()}
+                            onClick={commitOverride}
                           >
                             Use this
                           </button>
                         </div>
+                        {overrideCardView.pendingDraft && (
+                          <p className="gen-tier-note" style={{ marginTop: 6 }}>Not applied yet — click Use this or press Enter.</p>
+                        )}
+                        {lastOverrideCommit?.aliased && (
+                          <p className="gen-tier-note" style={{ marginTop: 6 }}>"{lastOverrideCommit.name}" is an alias — using {lastOverrideCommit.canonical}.</p>
+                        )}
                       </div>
                     </div>
                   )}
@@ -10366,6 +10604,15 @@ function App() {
                     </aside>
                   </div>
                   <div className="own-ways">
+                    {flowNoGroup ? (
+                      <div className="own-way own-way-pick">
+                        <span className="own-way-ic" aria-hidden="true">▤</span>
+                        <span>
+                          <b>Pick a sample in a worker group</b>
+                          {sampleGroupSelect}
+                        </span>
+                      </div>
+                    ) : (
                     <button type="button" className={state.sourceMode === 'existing' ? 'own-way on' : 'own-way'} aria-pressed={state.sourceMode === 'existing'}
                       onClick={() => chooseOwnEvents('existing')}>
                       <span className="own-way-ic" aria-hidden="true">▤</span>
@@ -10376,16 +10623,30 @@ function App() {
                           : 'Samples saved in this worker group, including samples inside installed packs'}</small>
                       </span>
                     </button>
+                    )}
+                    {flowNoGroup ? (
+                      <div className="own-way own-way-pick">
+                        <span className="own-way-ic" aria-hidden="true">◉</span>
+                        <span>
+                          <b>Capture live traffic</b>
+                          {sampleGroupSelect}
+                        </span>
+                      </div>
+                    ) : (
                     <button type="button" className={state.sourceMode === 'live-capture' ? 'own-way on' : 'own-way'} aria-pressed={state.sourceMode === 'live-capture'}
+                      disabled={!!liveCaptureBlock}
                       onClick={() => chooseOwnEvents('live-capture')}>
                       <span className="own-way-ic" aria-hidden="true">◉</span>
                       <span>
                         <b>Capture live traffic</b>
-                        <small>{activeWorkerGroup
-                          ? `${captureDuration} s on ${activeWorkerGroup}, up to ${captureMaxEvents} events. Use it when the feed already flows through this group.`
-                          : 'Select a worker group first'}</small>
+                        {liveCaptureBlock
+                          ? <small className="own-way-block">{liveCaptureBlock}</small>
+                          : <small>{activeWorkerGroup
+                            ? `${captureDuration} s on ${activeWorkerGroup}, up to ${captureMaxEvents} events. Use it when the feed already flows through this group.`
+                            : 'Select a worker group first'}</small>}
                       </span>
                     </button>
+                    )}
                     <label className={state.sourceMode === 'upload' ? 'own-way on' : 'own-way'}>
                       <input type="file" accept=".json,.log,.txt,.csv" onChange={(e) => { handleFileUpload(e); e.target.value = ''; }} style={{ display: 'none' }} />
                       <span className="own-way-ic" aria-hidden="true">⇪</span>
@@ -10778,7 +11039,7 @@ function App() {
             <StepNav>
               <span className="st-fit-status">{fitMeter(fit)}{SAMPLE_FIT_INFO[fit].label}{fit === 'own' ? ` · ${loadedCount} events` : ''}</span>
               {(fit === 'vendor' || fit === 'ai') && <button className="back" onClick={focusOwnPaste}>Use my own events</button>}
-              <button className="back" onClick={() => setStep(step === 'optimize-sample' ? 'optimize-goals' : packMode === 'flow' ? 'select-group' : packMode === 'experiment' ? 'name' : 'select-action')}>Back</button>
+              <button className="back" onClick={() => setStep(step === 'optimize-sample' ? 'optimize-goals' : packMode === 'flow' ? 'mode' : packMode === 'experiment' ? 'name' : 'select-action')}>Back</button>
               {(needsFetch || sampleBusy) ? (
                 <button className={aiFetch ? 'nav-ai' : undefined} disabled={sampleBusy} onClick={runFetch}>
                   {sampleBusy ? (aiFetch ? 'Generating…' : 'Loading…') : fetchLabel}
@@ -10941,6 +11202,13 @@ function App() {
                   eventCount={state.sampleEvents.split('\n').filter(l => l.trim()).length}
                   destOptions={FLOW_DEST_OPTIONS}
                   destFormats={state.destFormats}
+                  ta={taSel}
+                  ngsiemParser={state.ngsiemParser ?? null}
+                  onNgsiemParser={(parser) => update({ ngsiemParser: parser })}
+                  usage={state.usageOptimization ?? null}
+                  onUsageMode={on => setState(s => ({ ...s, usageOptimization: setUsageMode(s.usageOptimization, on) }))}
+                  onUsageSelect={sel => setState(s => ({ ...s, usageOptimization: { ...setUsageMode(s.usageOptimization, true), select: sel } }))}
+                  onTa={(sel) => { setTaSel(sel); update({ splunkTa: { sourcetype: sel.sourcetype, index: sel.index, indexTimeKeys: sel.indexTimeKeys, files: taFilesToPersist(sel.files), appId: taAppIdOf(sel.files), mode: offeredTaMode(sel.mode), ...(sel.output ? { output: sel.output } : {}), ...(sel.sourceFromEvent ? { sourceFromEvent: true } : sel.source ? { source: sel.source } : {}), ...(sel.indexTimeOff?.length ? { indexTimeOff: sel.indexTimeOff } : {}) } }); }}
                   onAddDests={(fmts) => {
                     // One update for the whole batch: the picker adds several at once,
                     // and separate update() calls would each start from the same state.
@@ -10971,8 +11239,13 @@ function App() {
                   defaultPpName={flowSourceLabel(effectiveSourcetype)}
                   pack={{
                     name: state.packName, group: selectedGroup || state.workerGroup,
+                    groups: workerGroups, health: workerHealthLoaded ? workerHealth : null, criblAi: isCriblAiActive(),
+                    onGroup: onFlowGroup,
+                    groupsLoading: groupsLoading || (!groupsLoaded && !groupsError), groupsError, onRetryGroups: retryFlowGroups,
                     existing: existingPacks, loading: packsLoading, overwrite: flowOverwrite,
-                    onName: v => { setFlowNameEdited(true); update({ packName: v }); }, onOverwrite: setFlowOverwrite,
+                    onName: v => { setFlowNameEdited(true); update({ packName: v }); },
+                    // Ticking overwrite makes this a rebuild of that pack: reuse the TA it keeps, without asking.
+                    onOverwrite: v => { setFlowOverwrite(v); if (v) void reusePackTa(flowPackCheck(state.packName, existingPacks, true).existing?.id || ''); },
                     defaultName: flowAutoName, onResetName: () => { setFlowNameEdited(false); setFlowOverwrite(false); },
                     ppOverwrite: flowPpOverwrite, onPpOverwrite: setFlowPpOverwrite,
                   }}
@@ -11057,6 +11330,20 @@ function App() {
                 </div>
               </div>
             )}
+            {state.splunkTa && (state.destFormats.includes('splunk_ta') || state.destFormat === 'splunk_ta') && (
+              <div className="dest-suboption dest-suboption-cim">
+                <div className="dest-suboption-head">
+                  <strong>Splunk TA — sourcetype {state.splunkTa.sourcetype}</strong>
+                  <span className="dest-suboption-chosen">{state.splunkTa.index ? `✓ index=${state.splunkTa.index}` : 'no index set'}</span>
+                </div>
+                <label className="dest-suboption-btns">
+                  Index{' '}
+                  <input type="text" value={state.splunkTa.index ?? ''} placeholder="(leave empty to keep the event's index)"
+                    title="Pre-filled when the TA's eventtypes name exactly one index. Empty = the pipeline sets no index."
+                    onChange={e => update({ splunkTa: { ...state.splunkTa!, index: e.target.value.trim() || undefined } })} />
+                </label>
+              </div>
+            )}
             {asimSelected && packMode !== 'flow' && (
               <div className="dest-suboption dest-suboption-sentinel">
                 <div className="dest-suboption-head">
@@ -11123,7 +11410,7 @@ function App() {
                   <strong>Cortex XSIAM — required input format for {effectiveSourcetype}</strong>
                   <span className="dest-suboption-chosen">
                     {xsiamFormatBlocked
-                      ? `Required ${xsiamRequiredFormat.format.toUpperCase()} · current sample is ${(xsiamDetectedFormat || 'unknown').toUpperCase()}`
+                      ? xsiamRequiredFormatMessage(xsiamRequiredFormat.format, xsiamDetectedFormat)
                       : `✓ ${(xsiamDetectedFormat || xsiamRequiredFormat.format).toUpperCase()} sample selected`}
                   </span>
                 </div>
@@ -11157,8 +11444,13 @@ function App() {
                 // 'sentinel'→chosen table (CSL→'commonsecuritylog' golden path).
                 const firstDest = resolveDestFmt(state.destFormats[0], state);
                 if (packMode === 'experiment' || packMode === 'flow') {
+                  const flowTarget = selectedGroup || state.workerGroup;
+                  const flowTargetOk = !!flowTarget && deployTargetStatus({
+                    group: flowTarget, health: workerHealthLoaded ? workerHealth : null, criblAi: isCriblAiActive(),
+                  }).selectable;
                   const flowBlock = packMode === 'flow'
-                    ? flowPackCheck(state.packName, existingPacks, flowOverwrite).blocked
+                    ? (!flowTargetOk ? 'Choose where to deploy the pack.' : null)
+                      || flowPackCheck(state.packName, existingPacks, flowOverwrite).blocked
                       || ppPackCheck(flowPp.name, effectiveSourcetype, state.destFormats, flowPp, existingPacks, flowPpOverwrite).blocked
                       || flowBlockedReason(state.destFormats, flowPp)
                     : null;
@@ -11169,10 +11461,11 @@ function App() {
                           whose screen opens with the short summary. */}
                       <button disabled={blocked || !!flowBlock || (packMode === 'flow' && packsLoading)} onClick={() => {
                         update({ destFormat: firstDest as DestFormat });
-                        if (packMode === 'flow') void startExperiment();
+                        if (packMode === 'flow' && usageStepApplies(state)) setStep('usage-reads');
+                        else if (packMode === 'flow') void startExperiment();
                         else setStep('experiment-setup');
                       }}>
-                        {packMode === 'flow' ? 'Build pack' : 'Next: Build plan'}
+                        {packMode === 'flow' ? (usageStepApplies(state) ? `Next: ${USAGE_STEP_TITLE}` : 'Build pack') : 'Next: Build plan'}
                       </button>
                     </>
                   );
@@ -11183,6 +11476,22 @@ function App() {
                   </button>
                 );
               })()}
+            </StepNav>
+          </div>
+        );
+      }
+
+      case 'usage-reads': {
+        const usageSt = state.destFormats.includes('splunk_ta') && state.splunkTa?.sourcetype ? state.splunkTa.sourcetype : effectiveSourcetype;
+        const usageSum = usageStepSummary(state.usageOptimization, state.destFormats);
+        return (
+          <div className="step">
+            <UsageReadsStep usage={state.usageOptimization} destFormats={state.destFormats} sourcetype={usageSt}
+              onChange={fn => setState(s => ({ ...s, usageOptimization: fn(s.usageOptimization) }))} />
+            <StepNav>
+              <button className="back" onClick={() => setStep('destination')}>Back</button>
+              {!usageSum.canProceed && <span className="step-desc nav-hint" role="status">Add a consumer, or tick “{USAGE_NOTHING_TO_ADD}”.</span>}
+              <button disabled={!usageSum.canProceed} onClick={() => void startExperiment()}>Build pack</button>
             </StepNav>
           </div>
         );
@@ -13899,7 +14208,10 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
               const profileArgs = ref
                 ? { workerGroup: ref.workerGroup, packId: ref.packId, pipelineId: ref.pipelineId, sampleName: ref.sampleName }
                 : { workerGroup: selectedGroup || state.workerGroup, packId: expPackId, pipelineId: pf.pipelineId, sampleName: getSampleName(effectiveSourcetype) };
-              return buildReportFormatVM(pf.stages, pf.format, pf.pipelineId, profileArgs);
+              const vm = buildReportFormatVM(pf.stages, pf.format, pf.pipelineId, profileArgs);
+              const inspection = inspectionForPipeline(expBuildTraces, pf.pipelineId);
+              const complexityLine = complexityLineForPipeline(expBuildTraces, pf.pipelineId);
+              return { ...vm, ...(inspection ? { inspection } : {}), complexityLine };
             })
           : (() => {
               const ref = deployedPipelines.find(d => d.destFormat === df) || deployedPipelines[0];
@@ -13907,7 +14219,10 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
               const profileArgs = ref
                 ? { workerGroup: ref.workerGroup, packId: ref.packId, pipelineId: ref.pipelineId, sampleName: ref.sampleName }
                 : undefined;
-              return [buildReportFormatVM(expStages, df, pipelineId, profileArgs)];
+              const vm = buildReportFormatVM(expStages, df, pipelineId, profileArgs);
+              const inspection = inspectionForPipeline(expBuildTraces, pipelineId);
+              const complexityLine = complexityLineForPipeline(expBuildTraces, pipelineId);
+              return [{ ...vm, ...(inspection ? { inspection } : {}), complexityLine }];
             })();
         return (
           <div className="step">
@@ -14115,7 +14430,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
           routeYml: pack.routeYml,
           pipelineYml: pack.pipelineYml,
           pipelineConf: pack.pipelineConf,
-          readme: pack.readme,
+          readme: withUsageReadme(pack.readme, ppState, sourceFormat, pack.pipelineId),
           sampleId: pack.sampleId,
           samplesYml: pack.samplesYml,
           sourcetype: sourceFormat,
@@ -14130,6 +14445,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
           createDatagen: false,
           referenceLookups,
           deferDeploy: true,
+          ...usageDeployFields(ppState, sourceFormat, pack.pipelineId, pack.pipelineConf),
         }, log);
         log(`✓ Post-processing pack ${result.packId} — pipeline ${result.pipelineId} (${fns.length} functions).`);
         // Score this post-process pack like a mapping stage: how much of the
@@ -14230,7 +14546,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         routeYml: pack.routeYml,
         pipelineYml: pack.pipelineYml,
         pipelineConf: pack.pipelineConf,
-        readme: pack.readme,
+        readme: withUsageReadme(pack.readme, ppState, sourcetype, pack.pipelineId),
         sampleId: pack.sampleId,
         samplesYml: pack.samplesYml,
         sourcetype,
@@ -14241,6 +14557,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         createDatagen: false,
         referenceLookups,
         deferDeploy: false,
+        ...usageDeployFields(ppState, sourcetype, pack.pipelineId, pack.pipelineConf),
       }, log);
       log(`✓ Deployed pack ${result.packId} — pipeline ${result.pipelineId} on ${state.workerGroup}.`);
       log(`Attach this pack as a post-processing pipeline on your ${ppDestFormat.toUpperCase()} destination.`);
@@ -14372,7 +14689,9 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         routeYml: pack.routeYml,
         pipelineYml: pack.pipelineYml,
         pipelineConf: pack.pipelineConf,
-        readme: pack.readme,
+        // The README is written once, here: it carries the usage section of every card of the pack.
+        readme: withPackUsageReadme(pack.readme, state, effectiveSourcetype,
+          formats.map((f, i) => ({ destFormat: f, pipelineId: i === 0 ? pack.pipelineId : getPipelineId(effectiveSourcetype, f) }))),
         sampleId: pack.sampleId,
         samplesYml: pack.samplesYml,
         sourcetype: effectiveSourcetype,
@@ -14384,6 +14703,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         referenceLookups,
         deferDeploy: true,
         breakerYml: pack.breakerYml,
+        ...usageDeployFields(firstState, effectiveSourcetype, pack.pipelineId, pack.pipelineConf),
       }, log);
 
       log(`Pipeline pushed: ${result.pipelineId}`);
@@ -14392,6 +14712,10 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         log(`Bundled ${result.bundledLookups.length} reference lookup(s) into pack (${total} rows total): ${result.bundledLookups.map(l => l.file).join(', ')}`);
       }
       deployed.push({ pipelineId: pack.pipelineId, destFormat: firstFormat, sourcetype: effectiveSourcetype, packId: effectivePackId, workerGroup: effectiveWorkerGroup, sampleName: sharedSampleName });
+      // Spec 299: the `_usage_optimized` pipeline is scored too, with its verified decision.
+      const firstOpt = usageOptimizedDeployedRef(deployed[deployed.length - 1],
+        usageDeployFields(firstState, effectiveSourcetype, pack.pipelineId, pack.pipelineConf), usageDecisionFor(firstState, effectiveSourcetype));
+      if (firstOpt) deployed.push(firstOpt);
       const goldenByPipeline: Record<string, boolean> = {
         [pack.pipelineId]: hasGoldenFormatPath(effectiveSourcetype, firstFormat, state.sampleEvents) && goldenPathMatchesSample(effectiveSourcetype, firstFormat, state.sampleEvents),
       };
@@ -14435,9 +14759,13 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
           routeFinal: isLast,
           deferDeploy: true,
           breakerYml: fmtPack.breakerYml,
+          ...usageDeployFields(fmtState, effectiveSourcetype, fmtPack.pipelineId, fmtPack.pipelineConf),
         }, log);
         log(`Pipeline pushed: ${addResult.pipelineId}`);
         deployed.push({ pipelineId: fmtPack.pipelineId, destFormat: fmt, sourcetype: effectiveSourcetype, packId: effectivePackId, workerGroup: effectiveWorkerGroup, sampleName: sharedSampleName });
+        const fmtOpt = usageOptimizedDeployedRef(deployed[deployed.length - 1],
+          usageDeployFields(fmtState, effectiveSourcetype, fmtPack.pipelineId, fmtPack.pipelineConf), usageDecisionFor(fmtState, effectiveSourcetype));
+        if (fmtOpt) deployed.push(fmtOpt);
         goldenByPipeline[fmtPack.pipelineId] = hasGoldenFormatPath(effectiveSourcetype, fmt, state.sampleEvents) && goldenPathMatchesSample(effectiveSourcetype, fmt, state.sampleEvents);
       }
 
@@ -14451,6 +14779,9 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
           golden: !!goldenByPipeline[dp.pipelineId],
           // Provenance for golden evidence: the deployed sample is this wizard's.
           sourceMode: state.sourceMode,
+          ...splunkTaScoreContext(dp.destFormat, state.splunkTa),
+          // NG SIEM Custom Parser: only a nextgen_parser pipeline gets it (capNgsiemParser).
+          ...ngsiemParserScoreContext(dp.destFormat, state.ngsiemParser),
           startTime: deployStartTime,
           log,
           repairQuality,
@@ -14507,7 +14838,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
       <aside className="pg-rail" aria-label="Modes and tools">
         <div className="pg-brand">
           <PackGeneratorLogo />
-          <div><b>360 Workbench</b><small className="build-number">build {BUILD_NUMBER}</small></div>
+          <div><b>{LITE ? '360 Workbench Lite' : '360 Workbench'}</b><small className="build-number">build {BUILD_NUMBER}</small></div>
           <button type="button" className="pg-collapse" onClick={toggleRail} aria-expanded={!railCollapsed}
             aria-label={railCollapsed ? 'Expand the menu' : 'Collapse the menu'} title={railCollapsed ? 'Expand the menu' : 'Collapse the menu'}>
             <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -14543,10 +14874,11 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
                 )}
               </button>
               {open && j.actions.map(item => (
-                <button key={item.id} type="button" className={`pg-nav pg-sub${railActionOn(item) ? ' on' : ''}`}
-                  title={item.id === 'anonymize' ? sampleTitle : item.id === 'arch' ? 'Open whiteboards, then Draw it on a board' : item.label}
+                <button key={item.id} type="button" className={`pg-nav pg-sub${railActionOn(item) ? ' on' : ''}${liteOffReason(item.liteOff) ? ' pg-lite-off' : ''}`}
+                  title={liteOffReason(item.liteOff) ?? (item.id === 'anonymize' ? sampleTitle : item.id === 'arch' ? 'Open whiteboards, then Draw it on a board' : item.label)}
                   disabled={railLocked && item.action.kind === 'mode'}
-                  onClick={() => runRailAction(item.action)}>
+                  aria-disabled={liteOffReason(item.liteOff) ? true : undefined}
+                  onClick={() => runRailItem(item)}>
                   {item.label}
                 </button>
               ))}
@@ -14751,6 +15083,7 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
       )}
       {/* Hidden, not unmounted, under a tool page: a build keeps its screen state. */}
       <main style={toolPage ? { display: 'none' } : undefined}>
+        {step !== 'mode' && <p className="pg-screen-build">build {BUILD_NUMBER}</p>}
         {demoOrigin && step.startsWith('demo-') && (
           <div className="wb-demo-banner">
             <span className="wb-said">{demoOrigin.prospect || 'Untitled prospect'}</span>
@@ -14766,7 +15099,13 @@ fortinet_fortigate,FortiGate CEF,fgt_cef_to_ocsf,ocsf,,`}</pre>
         )}
         {renderStep()}
       </main>
-      {toolPage && <main className="tp-main">{renderToolPage()}</main>}
+      {toolPage && <main className="tp-main"><p className="pg-screen-build">build {BUILD_NUMBER}</p>{renderToolPage()}</main>}
+      {liteNote && (
+        <div className="pg-lite-toast" role="status" onClick={() => setLiteNote(null)}>
+          <span aria-hidden="true">🔒</span><span>{liteNote}</span>
+          <button type="button" aria-label="Dismiss" onClick={() => setLiteNote(null)}>✕</button>
+        </div>
+      )}
       {eventModal && (
         <div className="modal-backdrop" onClick={() => setEventModal(null)}>
           <div className="modal-panel event-modal-panel" onClick={e => e.stopPropagation()}>

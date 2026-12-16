@@ -30,6 +30,7 @@ import {
   type AiSampleDoc, type VendorSampleDoc,
 } from './sample-library';
 import { resolvePoolSample, toPoolSampleResponse } from './samples-pool';
+import { LITE } from './build-flavor';
 import { loadSanitisedOverlay, mergeSanitisedOverlay } from './sanitised-sample-overlay';
 import { parseSanitisedSampleDoc, type SanitisedSampleDoc } from './sanitised-sample-store';
 import { getXsiamCefSample } from './xsiam-cef-samples';
@@ -842,6 +843,8 @@ export function getGoldenRepo(): string { return GOLDEN_REPO; }
 export function getGoldenBranch(): string { return GOLDEN_BRANCH; }
 
 export async function fetchGoldensFromGitHub(repo: string, branch: string, _token = ''): Promise<{ available: any[]; total?: number; error?: string }> {
+  // Lite: no shared pool to read. The bundled goldens are the whole set, so there is nothing to offer.
+  if (LITE) return { available: [] };
   const effectiveRepo = repo || GOLDEN_REPO;
   const effectiveBranch = branch || GOLDEN_BRANCH;
   try {

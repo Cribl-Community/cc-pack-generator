@@ -55,6 +55,8 @@ export interface FlowFormatInfo {
   ocsf?: boolean;
   aiReady?: boolean;
   notAiReady?: boolean;
+  /** Shown with a Beta pill wherever the format is offered (flowIsBeta). */
+  beta?: boolean;
   /** Summary wording for a card without the Optimize switch (default "destination schema"). */
   tag?: string;
   fixedNote: string;
@@ -103,6 +105,11 @@ export const FLOW_FORMATS: Record<string, FlowFormatInfo> = {
     label: 'Splunk raw', system: 'splunk', group: 'analytics', notAiReady: true,
     what: 'The event exactly as received, for Splunk to parse with its own add-on.',
     fixedNote: 'Full fidelity, unchanged. For a key=value source, Splunk CSV sends the same values in about half the licence.',
+  },
+  splunk_ta: {
+    label: 'Splunk TA', system: 'splunk', group: 'analytics', notAiReady: true, beta: true,
+    what: 'The event as received, parsed by your own Splunk add-on (TA) in Splunk.',
+    fixedNote: 'Full fidelity, unchanged. Splunk applies the TA.',
   },
   splunk_csv: {
     label: 'Splunk CSV (licence-optimized)', system: 'splunk', group: 'analytics', notAiReady: true, tag: 'lossless CSV',
@@ -159,6 +166,14 @@ export const FLOW_FORMATS: Record<string, FlowFormatInfo> = {
     what: 'The original event, byte for byte, for the NG SIEM connector’s vendor parser (one connector per parser).',
     fixedNote: 'Sent as the original _raw.',
   },
+  // CrowdStrike NG SIEM with the customer's own parser: the same raw-fidelity
+  // pipeline as `nextgen` (isNextGenRawFidelityFormat), plus the parser's literal
+  // tag assignments as __vendor/__product routing hints. _raw is never changed.
+  nextgen_parser: {
+    label: 'CrowdStrike NG SIEM (custom parser)', system: 'crowdstrike', group: 'analytics', notAiReady: true,
+    what: 'The original event, byte for byte, for your own NG SIEM parser (the parser file you upload is checked against the sample).',
+    fixedNote: 'Sent as the original _raw. Your parser runs in Falcon.',
+  },
   xsiam: {
     label: 'PaloAlto Cortex XSIAM', system: 'xsiam', group: 'analytics', notAiReady: true,
     what: 'Passthrough with vendor tagging.',
@@ -176,20 +191,10 @@ export const FLOW_FORMATS: Record<string, FlowFormatInfo> = {
   },
 };
 
-/**
- * Flow destinations that are a destination-specific name for a transform the
- * builder already has: Splunk raw / Elastic integration / SecOps raw are passthrough, Splunk/Elastic JSON
- * are Clean JSON. The card keeps its own key (its own pipeline,
- * `<source>_to_splunk_raw`, so Splunk raw and Elastic integration never collide); only
- * the transform is shared. Everything else builds as itself.
- */
-const FLOW_BUILD_FORMAT: Record<string, string> = {
-  splunk_raw: 'passthrough', elastic_raw: 'passthrough', chronicle_raw: 'passthrough', splunk_json: 'json', elastic_json: 'json',
-};
-
-export function flowBuildFormat(fmt: string): string {
-  return FLOW_BUILD_FORMAT[fmt] ?? fmt;
-}
+// Which transform each card builds as (FLOW_BUILD_FORMAT) lives in the leaf module
+// flow-build-format.ts, so pure callers (lake-dataset.ts) share the one definition.
+import { flowBuildFormat, flowScoreFormat } from './flow-build-format';
+export { flowBuildFormat, flowScoreFormat };
 
 // Lake & storage keeps its own order (OCSF, the recommended one, first); the
 // analytics tools are listed alphabetically.
@@ -228,6 +233,7 @@ const FLOW_ANALYTICS_FAMILIES: FlowDestPickerFamily[] = [
       { value: 'splunk_json', label: 'JSON' },
       { value: 'splunk_raw', label: 'Raw' },
       { value: 'splunk_csv', label: 'CSV' },
+      { value: 'splunk_ta', label: 'Splunk TA' },
     ],
   },
   {
@@ -247,6 +253,15 @@ const FLOW_ANALYTICS_FAMILIES: FlowDestPickerFamily[] = [
     variants: [
       { value: 'sentinel', label: 'Native table' },
       { value: 'asim', label: 'ASIM' },
+    ],
+  },
+  {
+    kind: 'family', key: 'crowdstrike', label: 'CrowdStrike NG SIEM',
+    what: 'Choose which parser reads the original line in Falcon.',
+    system: 'crowdstrike',
+    variants: [
+      { value: 'nextgen', label: 'Vendor parser' },
+      { value: 'nextgen_parser', label: 'Custom Parser' },
     ],
   },
 ];
@@ -382,6 +397,14 @@ export function flowBadgeFor(fmt: string, sourcetype: string, sampleEvents?: str
   return fmt === SPLUNK_CSV_FORMAT
     ? { text: 'Optimized', title: `Licence-optimized for ${st}: lossless on the sample and at least ${Math.round(CSV_RECOMMEND_SAVING * 100)}% smaller. The customer decides.` }
     : { text: 'Recommended', title: `Recommended for ${st}` };
+}
+
+/** Tooltip of the Beta pill. */
+export const FLOW_BETA_TITLE = 'Beta: works, but still being tested on more add-ons and data. Check the result before you rely on it.';
+
+/** True for a format that is offered as Beta (FlowFormatInfo.beta). */
+export function flowIsBeta(fmt: string): boolean {
+  return !!FLOW_FORMATS[fmt]?.beta;
 }
 
 /** Falls back to a neutral card for a format this map doesn't know yet. */

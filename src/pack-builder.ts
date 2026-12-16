@@ -1,4 +1,5 @@
 import type { WizardState, DestFormat } from './types';
+import { epochMsExprSource } from './epoch-ms';
 import goldenFormatsData from '../config/golden-formats.json';
 import { resolveSentinelTable, type SentinelTableKnowledge } from './sentinel-knowledge';
 import { csvToDelimSerde } from './extraction-delimiter';
@@ -15,17 +16,21 @@ import {
   xsiamProvenanceComment,
 } from './xsiam-builder';
 import { resolveXsiamDestination } from './xsiam-resolver';
-import { buildRawFidelityTagFunctions } from './raw-fidelity';
+import { buildRawFidelityTagFunctions, buildParserRoutingHintFunctions } from './raw-fidelity';
 import { SPLUNK_CSV_FORMAT, auditSplunkCsvDelivery, planSplunkCsv, splunkCsvReadmeSection, type CsvDeliveryAudit } from './splunk-csv';
+import { SPLUNK_TA_FORMAT, taReadmeSection, taDeliveryReadmeSection, readTa, auditSplunkTa, taContract, taSourcetypeDefinition, type TaSourcetypeDefinition } from './splunk-ta';
+import { taIndexTimeEffect, indexTimeReadmeSection, type IndexTimeTranslation } from './splunk-ta-index-time';
+import { taContractFull } from './splunk-ta-search-time';
 import { auditCefFormat, type CefFormatAudit } from './cef-format';
 import { buildCanonicalAliasAdd, repairCanonicalAliases, producedParseFields } from './mapping-aliases';
 import { auditSchemaConformance, auditUdmConformance, isSchemaConformanceFormat, isUdmConformanceFormat, type SchemaConformanceAudit, type UdmConformanceAudit } from './schema-conformance';
 import { ECS_SCHEMA_VERSION } from './ecs-conformance';
-import { auditXsiamParseConformance, isXsiamParseConformanceFormat, type XsiamParseConformanceAudit } from './xsiam-parse-conformance';
+import { auditXsiamParseConformance, isXsiamParseConformanceFormat, XSIAM_PARSE_KEEP_CAP, type XsiamParseConformanceAudit } from './xsiam-parse-conformance';
+import { NGSIEM_PARSER_FORMAT, auditNgsiemParser, ngsiemRoutingHints, type NgsiemParser } from './ngsiem-parser';
 import { scoreOcsfAgainstSchema, groundOcsfPipeline, ocsfAttributeTypes, ocsfClassByUid, ocsfClassDef, ocsfClassNameForKey, ocsfClassUidForKey, ocsfKeyForClass, resolveOcsfClassChoice, type OcsfSchemaScore } from './ocsf-schema';
 import { maskQuoted, replaceIdent, stripQuoted, structureOcsfMappingFields } from './ocsf-finalize';
 import { guardZeroDefaultFor } from './zero-defaults';
-
+import { computeUsagePack, usageOptimizedPipelineId } from './usage-pack';
 export { XsiamBuildError } from './xsiam-builder';
 
 // --- Source recognition + parser layer (moved to the lean, AI-free module) ---
@@ -264,13 +269,57 @@ function ensureRegexLiteral(rx: string): string {
 // accessor path=…" on the hyphen — even inside a string key. Only rewrites
 // keys that are otherwise-valid identifiers once cleaned; leaves normal
 // dynamic indexing (obj[i], arr[0]) untouched.
-function rewriteInvalidBracketReads(expr: string): string {
-  return expr.replace(/\[(['"])([^'"]+)\1\]/g, (match, _q, key: string) => {
+//
+// NOT rewritten: a read on an object whose keys are the DATA's own keys. Verified
+// live 2026-12-07 (pack_gen): `access['remote-ip']` on `access = JSON.parse(…)`
+// returns the value, and a JSON Parser ignores cleanFields (its keys stay
+// `remote-ip`). Rewriting that read to `access['remote_ip']` reads undefined.
+// Such objects are named by `rawKeyObjectNames()`; a read on a call result
+// (`JSON.parse(x)['remote-ip']`) is raw by construction.
+function rewriteInvalidBracketReads(expr: string, rawKeyBases: ReadonlySet<string> = new Set()): string {
+  return expr.replace(/([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\))?\[(['"])([^'"]+)\2\]/g, (match, base: string | undefined, _q, key: string) => {
+    if (base === ')' || (base && rawKeyBases.has(base.split('.')[0]))) return match;
     if (isSafeFieldName(key)) return match;                 // valid literal key — leave
     const cleaned = cleanCriblFieldName(key);
     if (!isSafeFieldName(cleaned)) return match;            // still invalid — leave for the expression guard to drop
-    return `['${cleaned}']`;
+    return `${base ?? ''}['${cleaned}']`;
   });
+}
+
+/**
+ * Fields that hold an object keyed by the data's OWN keys (not cleaned ones):
+ * an eval add `x = JSON.parse(…)`, or a JSON Parser (serde extract, type json)
+ * writing into `dstField`. Bracket reads on these keep their literal key.
+ */
+export function rawKeyObjectNames(functions: any[]): Set<string> {
+  const names = new Set<string>();
+  for (const fn of Array.isArray(functions) ? functions : []) {
+    if (fn?.id === 'eval' && Array.isArray(fn?.conf?.add)) {
+      for (const a of fn.conf.add) {
+        if (typeof a?.name === 'string' && /^\s*JSON\.parse\s*\(/.test(String(a?.value ?? ''))) names.add(a.name.split('.')[0]);
+      }
+    } else if (fn?.id === 'serde' && fn?.conf?.type === 'json' && typeof fn?.conf?.dstField === 'string' && fn.conf.dstField) {
+      names.add(fn.conf.dstField.split('.')[0]);
+    }
+  }
+  return names;
+}
+
+/**
+ * The nearest valid accessor path for an eval add name Cribl can't address:
+ * each dotted segment's illegal characters become `_` (Cribl's cleanFields
+ * rule) and a leading digit gets a `_` prefix. `remote-ip` → `remote_ip`,
+ * `1st` → `_1st`. Returns '' when no valid path exists (an empty segment).
+ * The AI writes the data's own key as the field name (17 of 19 keys of a
+ * syslog-framed access log were hyphenated); dropping those lost the event.
+ */
+export function cleanAccessorPath(name: string): string {
+  if (typeof name !== 'string' || !name) return '';
+  const path = name.split('.').map(seg => {
+    const s = seg.replace(/[^A-Za-z0-9_$]/g, '_');
+    return /^\d/.test(s) ? `_${s}` : s;
+  }).join('.');
+  return isSafeFieldName(path) ? path : '';
 }
 
 // An Eval assignment that writes a field back to itself has no effect and is
@@ -290,6 +339,19 @@ function isIdentityEvalAssignment(name: string, value: string): boolean {
 // escapes reserved words, and strips '@'-prefixed field names. Shared by the
 // repair path (client-side, iframe mode) and mirrored in schema-validator.mjs
 // for the dev-server backend.
+/**
+ * One log line for what the sanitizer changed, naming the fields (capped) — ''
+ * when it changed nothing. "17 unsafe item(s) fixed/dropped" hid that a whole
+ * syslog-framed JSON event had been thrown away.
+ */
+export function describeSanitized(r: { dropped: string[]; renamed?: string[] }, max = 6): string {
+  const list = (xs: string[]) => xs.slice(0, max).join(', ') + (xs.length > max ? `, … +${xs.length - max} more` : '');
+  const parts: string[] = [];
+  if (r.renamed?.length) parts.push(`renamed ${r.renamed.length} field name(s) Cribl can't address (${list(r.renamed)})`);
+  if (r.dropped.length) parts.push(`DROPPED ${r.dropped.length} unsafe item(s) (${list(r.dropped)})`);
+  return parts.join('; ');
+}
+
 /** Build options the sanitizer applies on top of its Cribl-safety fixes. */
 export interface SanitizeOptions {
   /** Quality setting `dropEmptyJsonFields`: drop null/blank top-level JSON fields at parse time. */
@@ -313,9 +375,13 @@ export function withJsonEmptyFieldFilter(fn: any, options: SanitizeOptions = {})
   return { ...fn, conf: { ...fn.conf, fieldFilterExpr: JSON_EMPTY_FIELD_FILTER_EXPR } };
 }
 
-export function sanitizeCriblFunctions(functions: any[], options: SanitizeOptions = {}): { functions: any[]; dropped: string[] } {
+export function sanitizeCriblFunctions(functions: any[], options: SanitizeOptions = {}): { functions: any[]; dropped: string[]; renamed: string[] } {
   const dropped: string[] = [];
+  // Eval add names Cribl can't address, KEPT under their cleaned name
+  // (`remote-ip -> remote_ip`). Reported separately: nothing was lost.
+  const renamed: string[] = [];
   const clean: any[] = [];
+  const rawKeyBases = rawKeyObjectNames(functions);
   for (const raw of csvToDelimSerde(functions)) {
     const fn = withJsonEmptyFieldFilter(raw, options);
     if (fn?.id === 'serde' && (fn?.conf?.type === 'kvp' || fn?.conf?.type === 'csv')) {
@@ -329,9 +395,14 @@ export function sanitizeCriblFunctions(functions: any[], options: SanitizeOption
       const keptAdds: any[] = [];
       for (const a of fn.conf.add) {
         let value = typeof a?.value === 'string' ? a.value : (a?.value == null ? '' : String(a.value));
-        value = rewriteInvalidBracketReads(stripAtPrefixIdentifiers(stripAtPrefixLiterals(value)));
-        const name = typeof a?.name === 'string' ? a.name.replace(/^@/, '') : a?.name;
-        if (!isSafeFieldName(name)) { dropped.push(`name "${a?.name}"`); continue; }
+        value = rewriteInvalidBracketReads(stripAtPrefixIdentifiers(stripAtPrefixLiterals(value)), rawKeyBases);
+        let name = typeof a?.name === 'string' ? a.name.replace(/^@/, '') : a?.name;
+        if (!isSafeFieldName(name)) {
+          const cleaned = cleanAccessorPath(name);
+          if (!cleaned) { dropped.push(`name "${a?.name}"`); continue; }
+          renamed.push(`${a?.name} -> ${cleaned}`);
+          name = cleaned;
+        }
         if (!isSafeEvalExpression(value)) { dropped.push(`${name}=${String(value).slice(0, 60)}`); continue; }
         if (isIdentityEvalAssignment(name, value)) { dropped.push(`identity ${name}=${value}`); continue; }
         keptAdds.push({ ...a, name, value: escapeReservedWords(value) });
@@ -424,7 +495,7 @@ export function sanitizeCriblFunctions(functions: any[], options: SanitizeOption
       clean.push(fn);
     }
   }
-  return { functions: withCefLabelAliases(clean), dropped };
+  return { functions: withCefLabelAliases(clean), dropped, renamed };
 }
 
 const CEF_LABEL_ALIAS_DESC = 'Name CEF custom fields (cs1-6/cn1-3) by their vendor-supplied Label';
@@ -737,7 +808,7 @@ export function lintMappingVacuity(
   sourcetypeRaw: string, destFormat: string,
   opts?: { emitted?: string[]; sampleEvents?: string },
 ): ContractLintFinding[] {
-  if (destFormat === 'xsiam' || destFormat === 'passthrough' || destFormat === 'json' || destFormat === 'raw_fields' || destFormat === 'manual' || destFormat === 'raw') return [];
+  if (destFormat === 'xsiam' || destFormat === 'passthrough' || destFormat === SPLUNK_TA_FORMAT || destFormat === 'json' || destFormat === 'raw_fields' || destFormat === 'manual' || destFormat === 'raw') return [];
   const sourcetype = canonicalizeSourcetype(sourcetypeRaw);
   if (!hasGoldenFormatPath(sourcetype, destFormat, opts?.sampleEvents)) return [];
   const reads = goldenSpecReadFields(destFormat, sourcetype);
@@ -1098,6 +1169,7 @@ function getFormatLabel(state: WizardState): string {
   if (isCimFormat(state.destFormat)) return cimSchemaLabel(state.destFormat);
   switch (state.destFormat) {
     case 'nextgen': return 'CrowdStrike NG SIEM';
+    case 'nextgen_parser': return 'CrowdStrike NG SIEM (custom parser)';
     case 'ocsf': return 'OCSF 1.9';
     case 'cef': return 'CEF (Common Event Format)';
     case 'commonsecuritylog': return 'Sentinel CommonSecurityLog';
@@ -1109,6 +1181,7 @@ function getFormatLabel(state: WizardState): string {
     case 'passthrough': return 'Passthrough (raw copy)';
     case 'raw_fields': return 'Raw + extracted fields';
     case 'splunk_raw': return 'Splunk raw';
+    case 'splunk_ta': return 'Splunk TA (Splunk parses)';
     case 'splunk_csv': return 'Splunk CSV (licence-optimized)';
     case 'splunk_json': return 'Splunk JSON';
     case 'elastic_raw': return 'Elastic integration';
@@ -1139,6 +1212,7 @@ function formatLabelShort(destFormat: string, manualFormat: string): string {
   }
   switch (destFormat) {
     case 'nextgen': return 'CrowdStrike NG SIEM';
+    case 'nextgen_parser': return 'CrowdStrike NG SIEM (custom parser)';
     case 'ocsf': return 'OCSF';
     case 'cef': return 'CEF';
     case 'commonsecuritylog': return 'CommonSecurityLog';
@@ -1150,6 +1224,7 @@ function formatLabelShort(destFormat: string, manualFormat: string): string {
     case 'passthrough': return 'Passthrough';
     case 'raw_fields': return 'Raw + fields';
     case 'splunk_raw': return 'Splunk raw';
+    case 'splunk_ta': return 'Splunk TA';
     case 'splunk_csv': return 'Splunk CSV';
     case 'splunk_json': return 'Splunk JSON';
     case 'elastic_raw': return 'Elastic integration';
@@ -1176,9 +1251,9 @@ function getSampleName(sourcetype: string): string {
   return `${sourcetype}_sample.log`;
 }
 
-function buildRouteYml(state: WizardState, sourcetype: string): string {
+function buildRouteYml(state: WizardState, sourcetype: string, routePipelineId?: string): string {
   const filter = state.routeFilter || `sourcetype=='${sourcetype}'`;
-  const pipelineId = getPipelineId(sourcetype, state.destFormat);
+  const pipelineId = routePipelineId || getPipelineId(sourcetype, state.destFormat);
   return `id: default
 groups: {}
 comments: []
@@ -1555,7 +1630,18 @@ function getSuspiciousFlagFunctions(sourcetypeRaw: string, toggles: Record<strin
 
 // --- Schema mapping ---
 
-export function getMappingFunctions(sourcetypeRaw: string, destFormat: string): PipelineFunction[] {
+/**
+ * The raw-fidelity tag step: the shared envelope-derived vendor/product tag, then —
+ * for `nextgen_parser` only — the parser's literal tag values as routing hints
+ * (after, so they win). Bare `nextgen` gets exactly buildRawFidelityTagFunctions().
+ */
+function nextGenTagFunctions(destFormat: string, ngsiemParser?: NgsiemParser | null): PipelineFunction[] {
+  const tag = buildRawFidelityTagFunctions();
+  if (destFormat !== NGSIEM_PARSER_FORMAT || !ngsiemParser) return tag;
+  return [...tag, ...buildParserRoutingHintFunctions(ngsiemRoutingHints(ngsiemParser))];
+}
+
+export function getMappingFunctions(sourcetypeRaw: string, destFormat: string, opts: { ngsiemParser?: NgsiemParser | null } = {}): PipelineFunction[] {
   const sourcetype = canonicalizeSourcetype(sourcetypeRaw);
   // asim#<dataClass> variants share the legacy static ASIM fallback (the golden
   // path via resolveGoldenFormat is the primary route for these).
@@ -1569,7 +1655,7 @@ export function getMappingFunctions(sourcetypeRaw: string, destFormat: string): 
   // early return.
   if (isNextGenRawFidelityFormat(destFormat)) {
     const dataClass = destFormat.includes('#') ? destFormat.split('#')[1] : staticDataClassFor(sourcetype);
-    return [...buildOcsfEnvelopeHeader(sourcetype, dataClass), ...buildRawFidelityTagFunctions()];
+    return [...buildOcsfEnvelopeHeader(sourcetype, dataClass), ...nextGenTagFunctions(destFormat, opts.ngsiemParser)];
   }
   switch (destFormat) {
     case 'ocsf': return getOcsfMapping(sourcetype);
@@ -3456,7 +3542,78 @@ export function buildPackReadme(args: {
   sampleEvents?: string;
   /** The sourcetype the build emits (batch: the user's explicit one) — names a learned plan's props stanza. */
   outputSourcetype?: string;
+  /** splunk_ta: the TA's index-time keys (taIndexTimeKeyNames) — listed under "Done by Splunk's TA in this mode". */
+  taIndexTimeKeys?: string[];
+  /** splunk_ta (spec 104): the source the pack sets, for the "Send it to Splunk" section. */
+  taSource?: { source?: string; sourceFromEvent?: boolean };
+  /** splunk_ta (spec 300): the translated index-time work, for "Index-time work done in this pack". */
+  taIndexTime?: { translation: IndexTimeTranslation; def: TaSourcetypeDefinition } | null;
+  /** splunk_ta (spec 301): the search-time section for the Cribl pre-parse modes (replaces "Done by Splunk's TA" for mode C). */
+  taSearchTimeReadme?: string | null;
 }): string {
+  const readme = buildPackReadmeBase(args);
+  const formats = (args.allFormats && args.allFormats.length) ? args.allFormats : [args.destFormat];
+  if (!args.taIndexTimeKeys && !formats.includes(SPLUNK_TA_FORMAT)) return readme;
+  if (args.taIndexTime) {
+    const searchTime = args.taSearchTimeReadme ?? taSearchTimeReadmeSection();
+    const inPack = args.taIndexTime.translation.items.filter((i: { state: string }) => i.state === 'applied').map((i: { key: string }) => i.key);
+    return `${readme.trimEnd()}\n\n${indexTimeReadmeSection(args.taIndexTime.translation, args.taIndexTime.def)}\n${searchTime}\n\n${taDeliveryReadmeSection({ ...(args.taSource || {}), indexTimeInPack: inPack, timeInPack: args.taIndexTime.translation.functions.some((f: { id?: string; conf?: { add?: { name: string }[] } }) => f.id === 'auto_timestamp' || (f.conf?.add || []).some(a => a.name === '_time')) })}\n`;
+  }
+  return `${readme.trimEnd()}\n\n${taReadmeSection(args.taIndexTimeKeys || [])}\n\n${taDeliveryReadmeSection(args.taSource || {})}\n`;
+}
+
+/**
+ * Spec 301: the TA cap for the Cribl pre-parse modes. The pack's output is the parsed fields (as JSON
+ * in _raw), so each kept sample event's TA fields — extraction layer for 'extract', the whole
+ * search-time layer (taContractFull) for 'full' — are compared with the output event's fields. Fields
+ * the contract cannot produce (manual / unsupported / missing items) are never compared.
+ */
+function auditSplunkTaParsed(
+  inv: ReturnType<typeof readTa>,
+  ta: { sourcetype: string; files: import('./splunk-ta').TaFile[]; mode?: string },
+  rawEvents: string[], outputEvents: unknown[],
+  prepare: (raw: string) => { dropped: boolean; sourcetype: string; raw: string },
+): { applicable: boolean; compared: number; agreeing: number; cap: number | null; note?: string; nullQueued?: number } {
+  const prepared = rawEvents.map(prepare);
+  const kept = prepared.filter((p) => !p.dropped);
+  const nullQueued = prepared.length - kept.length;
+  if (kept.length !== outputEvents.length) return { applicable: false, compared: 0, agreeing: 0, cap: null, note: 'TA cap not applied: output events do not line up with the sample', nullQueued };
+  const contracts = new Map<string, ReturnType<typeof taContractFull>>();
+  const contractFor = (st: string) => {
+    let c = contracts.get(st);
+    if (!c) { c = ta.mode === 'full' ? taContractFull(inv, st, ta.files) : taContract(inv, st); contracts.set(st, c); }
+    return c;
+  };
+  const fieldsOf = (e: unknown): Record<string, unknown> => {
+    const o = (e ?? {}) as Record<string, unknown>;
+    if (typeof o._raw === 'string' && /^\s*\{/.test(o._raw)) { try { return { ...o, ...JSON.parse(o._raw) }; } catch { /* not JSON */ } }
+    return o;
+  };
+  const same = (a: unknown, b: unknown) => (Array.isArray(a) || Array.isArray(b)
+    ? Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => String(x) === String(b[i]))
+    : a !== undefined && b !== undefined && String(a) === String(b));
+  let compared = 0;
+  let agreeing = 0;
+  kept.forEach((p, i) => {
+    const want = contractFor(p.sourcetype).extract(p.raw).fields;
+    const got = fieldsOf(outputEvents[i]);
+    for (const [k, v] of Object.entries(want)) { compared++; if (same(v, got[k])) agreeing++; }
+  });
+  const dropNote = nullQueued ? `${nullQueued} sample event${nullQueued === 1 ? '' : 's'} dropped by the TA's nullQueue rules, left out of the comparison` : undefined;
+  if (compared === 0) return { applicable: true, compared, agreeing, cap: null, note: ['TA extracts nothing from this sample', dropNote].filter(Boolean).join('; '), nullQueued };
+  return { applicable: true, compared, agreeing, cap: agreeing < compared ? Math.round((100 * agreeing) / compared) : null, ...(dropNote ? { note: dropNote } : {}), nullQueued };
+}
+
+/** With the index-time work in the pack, what stays with the TA on the Splunk side (spec 300). */
+function taSearchTimeReadmeSection(): string {
+  return [
+    "## Done by Splunk's TA in this mode",
+    '',
+    "The TA installed on your Splunk search head still does the search-time half, as it always has: field extractions, aliases, calculated fields, lookups, eventtypes and tags.",
+  ].join('\n');
+}
+
+function buildPackReadmeBase(args: Parameters<typeof buildPackReadme>[0]): string {
   const enabledOptions: string[] = [];
   const disabledOptions: string[] = [];
   const formats = (args.allFormats && args.allFormats.length) ? args.allFormats : [args.destFormat];
@@ -3621,6 +3778,7 @@ function destFormatDescription(format: string): string {
     case 'passthrough': return 'Passthrough (raw copy)';
     case 'raw_fields': return 'Raw + extracted fields';
     case 'splunk_raw': return 'Splunk raw (passthrough)';
+    case 'splunk_ta': return 'Splunk TA (raw copy + the TA sourcetype; Splunk\'s TA extracts at search time)';
     case 'splunk_csv': return 'Splunk CSV (lossless licence reduction)';
     case 'splunk_json': return 'Splunk JSON (clean JSON)';
     case 'elastic_raw': return 'Elastic integration (original line)';
@@ -4356,7 +4514,10 @@ export function isOcsfFormat(destFormat: string): boolean {
  * `'nextgen'` a caller started with.
  */
 export function isNextGenRawFidelityFormat(destFormat: string): boolean {
-  return destFormat === 'nextgen' || destFormat.startsWith('nextgen#');
+  // `nextgen_parser` (Custom Parser) is the same raw-fidelity pipeline; its only
+  // addition is the parser's literal tag values as routing hints (see
+  // getMappingFunctions / buildPipelineFunctionsWithMappings).
+  return destFormat === 'nextgen' || destFormat.startsWith('nextgen#') || destFormat === NGSIEM_PARSER_FORMAT;
 }
 
 /** OCSF output that is graded as OCSF. NG-SIEM ships the vendor's raw line, never OCSF. */
@@ -4558,6 +4719,9 @@ export function dispatchesOcsfClassPerEvent(destFormat: string, sourcetypeRaw: s
 // the SAMPLE-inferred class (see effectiveDataClass), not the name-only table —
 // so build AND score must both pass the same sample to agree on one schema.
 function resolveGoldenFormat(destFormat: string, sourcetypeRaw?: string, sampleEvents?: string): GoldenFormatSpec | null {
+  // The Custom Parser card builds the `nextgen` raw-fidelity pipeline (same spec,
+  // same log_time contract); only its routing hints differ.
+  if (destFormat === NGSIEM_PARSER_FORMAT) destFormat = 'nextgen';
   const deref = (s: GoldenFormatSpec | undefined) => s ? (s.aliasOf ? GOLDEN_FORMATS[s.aliasOf] : s) : undefined;
   if (sourcetypeRaw) {
     const st = canonicalizeSourcetype(sourcetypeRaw);
@@ -4970,20 +5134,9 @@ function resolveExpr(expr: string, rules: Record<string, string> | undefined): s
 // date string. The two purely-integer branches (ms/s) MUST be checked before
 // the fractional ones, else a 13-digit ms value with no fraction would fall
 // through; order here matches that requirement.
-// Apache/NCSA CLF `30/Sep/2026:01:14:22 +0000` is not Date-parseable; reorder it
-// to `Sep 30 2026 01:14:22 +0000` (which V8 parses). Non-CLF strings are untouched.
-const CLF_TIME_RE = '/^(\\d{1,2})\\/([A-Za-z]{3})\\/(\\d{4}):(\\d{2}:\\d{2}:\\d{2})\\s*([+-]\\d{4})?$/';
-// RFC 3164 syslog has no year (`Sep 30 03:14:27`): V8 reads that as 2001, which
-// put a third of the packtester timestamps 25 years back (audit 2026-10-12). Use
-// the current year, or the previous one when that lands more than a day ahead
-// (a December event read in January).
-const SYSLOG_NOYEAR_RE = '/^([A-Za-z]{3})\\s+(\\d{1,2})\\s+(\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?)$/';
+// The expression body lives in src/epoch-ms.ts (shared with src/splunk-ta-index-time.ts).
 export function epochMsExpr(srcExpr: string): string {
-  const s = `String(${srcExpr})`;
-  const inYear = (y: string) => `new Date(${s}.replace(${SYSLOG_NOYEAR_RE}, '$1 $2 ' + (${y}) + ' $3')).getTime()`;
-  const thisYear = 'new Date().getFullYear()';
-  const noYear = `(${inYear(thisYear)} > new Date().getTime() + 86400000 ? ${inYear(`${thisYear} - 1`)} : ${inYear(thisYear)})`;
-  return `(/^\\d{13}$/.test(${s}) ? Number(${srcExpr}) : /^\\d{10}$/.test(${s}) ? Number(${srcExpr}) * 1000 : /^\\d{13}\\.\\d+$/.test(${s}) ? Number(${srcExpr}) : /^\\d{10}\\.\\d+$/.test(${s}) ? Number(${srcExpr}) * 1000 : ${SYSLOG_NOYEAR_RE}.test(${s}) ? ${noYear} : new Date(${s}.replace(${CLF_TIME_RE}, '$2 $1 $3 $4 $5')).getTime())`;
+  return epochMsExprSource(srcExpr);
 }
 
 // --- Deterministic schema-validated verification -----------------------------
@@ -5171,7 +5324,7 @@ export function decodeSapSalValues(text: string): string[] | null {
 const ISO_DATETIME_RE = /\b\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?/g;
 const CLOCK_TIME_RE = /(?<![\w:])\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?!\d)/g;
 
-function collectSampleValues(rawEvents: string[]): Set<string> {
+export function collectSampleValues(rawEvents: string[]): Set<string> {
   const values = new Set<string>();
   const NOISE = new Set(['true', 'false', 'null', 'undefined', 'the', 'and', 'for', 'was', 'this', 'that', 'with']);
   const add = (v: any) => {
@@ -5279,7 +5432,7 @@ function collectSampleValues(rawEvents: string[]): Set<string> {
 
 // Flatten an output event's populated scalar values into a lowercase string set
 // for membership testing (so we can ask "did sample value X reach the output?").
-function collectOutputValues(events: any[], ignoreRaw = false, limit = 8): Set<string> {
+export function collectOutputValues(events: any[], ignoreRaw = false, limit = 8): Set<string> {
   const out = new Set<string>();
   const walk = (v: any) => {
     if (v == null) return;
@@ -5323,7 +5476,7 @@ function collectOutputValues(events: any[], ignoreRaw = false, limit = 8): Set<s
 // equivalent (port "443" → 443), or as a substring of a compound output value
 // (a URL/path fragment). Timestamps handled by the caller (excluded) so a valid
 // epoch transform isn't flagged as a lost raw datetime string.
-function valueReached(val: string, outputValues: Set<string>): boolean {
+export function valueReached(val: string, outputValues: Set<string>): boolean {
   if (outputValues.has(val)) return true;
   // numeric normalization: "443" vs 443, "0.0" trimming
   const n = Number(val);
@@ -5344,7 +5497,7 @@ function valueReached(val: string, outputValues: Set<string>): boolean {
 // Values that are typically TRANSFORMED (not passed verbatim) — a datetime
 // becomes an epoch, so its raw string legitimately won't appear in output. We
 // drop such values from the denominator rather than count them as lost.
-function isTransformedValue(val: string): boolean {
+export function isTransformedValue(val: string): boolean {
   // ISO-ish datetime, or a syslog date like "Nov 26 00:50:35".
   if (/\d{4}-\d{2}-\d{2}[t\s]\d{2}:\d{2}/.test(val)) return true;
   if (/^[a-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}/.test(val)) return true;
@@ -5424,9 +5577,86 @@ export function sampleValueDenominator(rawEvents: string[]): number {
   return all.size;
 }
 
-export function scoreValueCoverage(rawEvents: string[], outputEvents: any[], ignoreRaw = false): ValueCoverageResult {
+/** What a usage-optimized pipeline drops on purpose (spec 299): kvp keys / json leaves, and blanked csv columns. */
+export interface IntentionallyDropped { keys: string[]; columns: number[] }
+
+const DROP_KV_RE = /("(?:[^"\\]|\\.)*")|(?:^|(?<=\s))([A-Za-z_][\w.-]*)=("(?:[^"\\]|\\.)*"|\S*)/g;
+
+function splitDropCsv(line: string, delimiter: string): string[] {
+  const cells: string[] = [];
+  let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') { q = !q; cur += c; } else if (c === delimiter && !q) { cells.push(cur); cur = ''; } else cur += c;
+  }
+  cells.push(cur);
+  return cells;
+}
+
+/**
+ * Sample values that sit ONLY in an intentionally dropped part of the sample
+ * (a dropped kvp `key=value`, a dropped json leaf, a blanked csv column). They
+ * leave the coverage denominator, as enrichment fields do — a value that also
+ * appears in a kept part still counts.
+ */
+export function intentionallyDroppedValues(rawEvents: string[], dropped?: IntentionallyDropped | null): Set<string> {
+  const keys = new Set((dropped?.keys || []).filter(k => typeof k === 'string' && k));
+  const columns = new Set((dropped?.columns || []).filter(c => Number.isInteger(c) && c >= 0));
+  const droppedVals = new Set<string>();
+  const keptVals = new Set<string>();
+  if (!keys.size && !columns.size) return droppedVals;
+  for (const ev of (rawEvents || []).slice(0, 8)) {
+    const raw = String(ev ?? '');
+    const gone: string[] = [];
+    let kept = raw;
+    let obj: unknown = null;
+    if (/^\s*\{[\s\S]*\}\s*$/.test(raw)) { try { obj = JSON.parse(raw); } catch { obj = null; } }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      if (keys.size) {
+        const keptObj: Record<string, unknown> = {};
+        const goneObj: Record<string, unknown> = {};
+        const walk = (v: unknown, path: string, name: string) => {
+          if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v as object).length) {
+            for (const [k, c] of Object.entries(v as Record<string, unknown>)) walk(c, path ? `${path}.${k}` : k, k);
+            return;
+          }
+          const segs = path.split('.');
+          const hit = keys.has(path) || keys.has(name) || segs.some((_, i) => i > 0 && keys.has(segs.slice(0, i).join('.')));
+          (hit ? goneObj : keptObj)[path] = v;
+        };
+        walk(obj, '', '');
+        if (Object.keys(goneObj).length) { gone.push(JSON.stringify(goneObj)); kept = JSON.stringify(keptObj); }
+      }
+    } else {
+      if (keys.size) {
+        kept = kept.replace(DROP_KV_RE, (m, quoted, key) => {
+          if (quoted || !key || !keys.has(key)) return m;
+          gone.push(m);
+          return ' ';
+        });
+      }
+      if (columns.size) {
+        const delimiter = kept.includes('\t') && !kept.includes(',') ? '\t' : ',';
+        const cells = splitDropCsv(kept, delimiter);
+        if (cells.length > 1) {
+          kept = cells.map((c, i) => { if (columns.has(i)) { if (c) gone.push(c); return ''; } return c; }).join(delimiter);
+        }
+      }
+    }
+    // Read the WHOLE line, as the denominator does: a lone fragment (`type=traffic`) reads as prose and
+    // yields nothing. A value that sits in a dropped part and nowhere in the kept text was dropped.
+    // Nothing gone → `kept` is the line itself, so every value lands in keptVals below.
+    for (const v of collectSampleValues([raw])) if (!kept.includes(v) && gone.some(g => g.includes(v))) droppedVals.add(v);
+    for (const v of collectSampleValues([kept])) keptVals.add(v);
+  }
+  for (const v of keptVals) droppedVals.delete(v);
+  return droppedVals;
+}
+
+export function scoreValueCoverage(rawEvents: string[], outputEvents: any[], ignoreRaw = false, intentionallyDropped?: IntentionallyDropped): ValueCoverageResult {
   const fail = { supported: false, score: 0, band: 'fail' as const, totalValues: 0, coveredValues: 0, lostValues: [], sparse: false };
   if (!rawEvents?.length || !outputEvents?.length) return fail;
+  const droppedOnPurpose = intentionallyDropped ? intentionallyDroppedValues(rawEvents, intentionallyDropped) : null;
 
   // Cap denominator to "covered-elsewhere": a value only counts as LOST if it
   // reaches NO output event in the sample. Different event types in one sample
@@ -5447,7 +5677,7 @@ export function scoreValueCoverage(rawEvents: string[], outputEvents: any[], ign
   // Per-event denominator to avoid one huge event dominating; union the values.
   const allValues = new Set<string>();
   const perEventValues = rawEvents.slice(0, 8).map(ev => {
-    const vs = [...collectSampleValues([ev])].filter(v => !isTransformedValue(v));
+    const vs = [...collectSampleValues([ev])].filter(v => !isTransformedValue(v) && !droppedOnPurpose?.has(v));
     vs.forEach(v => allValues.add(v));
     return vs;
   });
@@ -6299,6 +6529,9 @@ export interface AuthoritativeScoreResult {
   udm?: UdmConformanceAudit | null;
   rawFidelity?: RawFidelityAudit | null;
   splunkCsv?: CsvDeliveryAudit | null;
+  splunkTa?: { compared: number; agreeing: number; cap: number | null; note?: string };
+  /** nextgen_parser: what capNgsiemParser did — counts + note only, never parser content. */
+  ngsiemParser?: { compared: number; agreeing: number; errored: number; events: number; cap: number | null; note?: string };
 }
 
 // OCSF nested content objects — real event signal, NOT metadata/envelope
@@ -6483,6 +6716,67 @@ export function scoreAuthoritative(opts: {
   rawEvents: string[];
   outputEvents: any[];
   aiScore?: number | null;
+  splunkTa?: import('./splunk-ta').TaScoreContext | null;
+  /** nextgen_parser only: the customer's NG-SIEM parser, so capNgsiemParser can grade against it. */
+  ngsiemParser?: NgsiemParser | null;
+  /**
+   * Spec 299: `usageRewriteFor(pipelineId, decision)` (src/usage-pack.ts) — set ONLY when the
+   * pipeline scored is `<base>_usage_optimized`. The raw-fidelity audit then accepts a verified
+   * rewrite of a sample line; the parser / TA caps below still bind.
+   */
+  verifiedRewrite?: ((line: string) => string) | null;
+}): AuthoritativeScoreResult {
+  const base = scoreAuthoritativeBase(opts);
+  if (opts.destFormat === NGSIEM_PARSER_FORMAT) {
+    const parser = opts.ngsiemParser;
+    if (!parser || !parser.script) {
+      return { ...base, ngsiemParser: { compared: 0, agreeing: 0, errored: 0, events: 0, cap: null, note: 'Parser cap not applied: no parser available to this scorer' } };
+    }
+    const audit = auditNgsiemParser({ parser, rawEvents: opts.rawEvents, outputEvents: opts.outputEvents });
+    // More than half the lines end in an error: they reach Falcon but stay unparsed.
+    const errorCap = audit.events > 0 && audit.errored * 2 > audit.events ? XSIAM_PARSE_KEEP_CAP : null;
+    const caps = [audit.applicable ? audit.cap : null, errorCap].filter((c): c is number => c != null);
+    const cap = caps.length ? Math.min(...caps) : null;
+    const notes = [audit.note, errorCap != null ? `${audit.errored}/${audit.events} events end in a parser error` : undefined].filter(Boolean);
+    const ngsiemParser = { compared: audit.compared, agreeing: audit.agreeing, errored: audit.errored, events: audit.events, cap, ...(notes.length ? { note: notes.join('; ') } : {}) };
+    // capNgsiemParser: same family as capSplunkTa / capXsiam — can only LOWER a score.
+    const capNgsiemParser = (r: AuthoritativeScoreResult): AuthoritativeScoreResult =>
+      cap != null && r.score > cap
+        ? { ...r, score: cap, band: cap >= 85 ? 'good' : cap >= 60 ? 'warn' : 'fail' }
+        : r;
+    return { ...capNgsiemParser(base), ngsiemParser };
+  }
+  if (opts.destFormat !== SPLUNK_TA_FORMAT) return base;
+  const ta = opts.splunkTa;
+  if (!ta || !ta.files || ta.files.length === 0) {
+    return { ...base, splunkTa: { compared: 0, agreeing: 0, cap: null, note: 'TA cap not applied: no TA available to this scorer' } };
+  }
+  const inv = readTa(ta.files);
+  const taDef = taSourcetypeDefinition(inv, ta.sourcetype);
+  const prepare = (raw: string) => taIndexTimeEffect(taDef, raw, ta.sourcetype, ta.indexTimeOff);
+  const audit = ta.mode === 'extract' || ta.mode === 'full'
+    ? auditSplunkTaParsed(inv, ta, opts.rawEvents, opts.outputEvents, prepare)
+    : auditSplunkTa({
+      inv, sourcetype: ta.sourcetype, rawEvents: opts.rawEvents, outputEvents: opts.outputEvents, source: ta.source, sourceFromEvent: ta.sourceFromEvent,
+      prepare,
+    });
+  const splunkTa = { compared: audit.compared, agreeing: audit.agreeing, cap: audit.cap, ...(audit.note ? { note: audit.note } : {}), ...(audit.nullQueued ? { nullQueued: audit.nullQueued } : {}) };
+  // capSplunkTa: same family as capXsiam — can only LOWER a score.
+  const capSplunkTa = (r: AuthoritativeScoreResult): AuthoritativeScoreResult =>
+    audit.applicable && audit.cap != null && r.score > audit.cap
+      ? { ...r, score: audit.cap, band: audit.cap >= 85 ? 'good' : audit.cap >= 60 ? 'warn' : 'fail' }
+      : r;
+  return { ...capSplunkTa(base), splunkTa };
+}
+
+function scoreAuthoritativeBase(opts: {
+  destFormat: string;
+  sourcetype?: string;
+  rawSampleKeys: string[];
+  rawEvents: string[];
+  outputEvents: any[];
+  aiScore?: number | null;
+  verifiedRewrite?: ((line: string) => string) | null;
 }): AuthoritativeScoreResult {
   const { destFormat, sourcetype, rawSampleKeys, rawEvents, outputEvents, aiScore } = opts;
   // The score MUST resolve the same `#dataClass` schema the build did — so the
@@ -6492,7 +6786,11 @@ export function scoreAuthoritative(opts: {
   // spec lens scores against what the source can fill, not against its own output.
   const golden = scoreGoldenSpecCoverage(destFormat, outputEvents, sourcetype, sampleText, rawSampleKeys);
   const spec = validateOutputAgainstSpec(destFormat, outputEvents, rawSampleKeys, sourcetype, sampleText);
-  const coverage = scoreValueCoverage(rawEvents, outputEvents);
+  // Spec 299: a verified usage rewrite (`verifiedRewriteFor`) carries the keys/columns it drops on
+  // purpose; their values leave the coverage denominator, so splunk_ta (scored by coverage over the
+  // rewritten `_raw`) does not read every dropped key as lost. No rewrite → today's coverage.
+  const coverage = scoreValueCoverage(rawEvents, outputEvents, false,
+    (opts.verifiedRewrite as { dropped?: IntentionallyDropped } | null | undefined)?.dropped);
   const isGoldenPath = sourcetype ? hasGoldenFormatPath(sourcetype, destFormat, sampleText) : false;
 
   // NG-SIEM ships the original line to a vendor parser, so no mapped schema (OCSF,
@@ -6500,7 +6798,7 @@ export function scoreAuthoritative(opts: {
   // line only measures its own tokenizer. The score is the share of events whose
   // `_raw` is an original sample line with nothing billable beside it.
   if (isNextGenRawFidelityFormat(destFormat)) {
-    const rawFidelity = auditRawFidelity(rawEvents, outputEvents);
+    const rawFidelity = auditRawFidelity(rawEvents, outputEvents, opts.verifiedRewrite);
     if (rawFidelity.applicable && rawFidelity.cap != null) {
       const score = rawFidelity.cap;
       return {
@@ -7072,7 +7370,7 @@ export function buildGoldenFormatMapping(sourcetypeRaw: string, destFormat: stri
   // catalog. Bypass the generic mapping builder entirely.
   if (destFormat === 'xsiam') return buildXsiamTagging(sourcetype, sampleEvents);
   // Passthrough forwards events unchanged — no field mapping at all.
-  if (destFormat === 'passthrough') return [];
+  if (destFormat === 'passthrough' || destFormat === SPLUNK_TA_FORMAT) return [];
   // Sample-aware: the `#dataClass` schema variant is chosen from the sample when
   // one is present, so the mapping matches what the source actually carries.
   const resolvedSpec = resolveGoldenFormat(destFormat, sourcetype, sampleEvents);
@@ -7915,7 +8213,7 @@ function buildPipelineConfWithMappings(state: WizardState, sourcetype: string, r
   // skip the sourcetype parse/map assembly entirely — see src/postprocess-builder.ts.
   const functions = (prebuiltFunctions && prebuiltFunctions.length)
     ? prebuiltFunctions
-    : buildPipelineFunctionsWithMappings(sourcetype, state.destFormat, state.manualFormat, reductionToggles, allowCodeFunctions, aiMappings, aiParseFunctions, state.sampleEvents);
+    : buildPipelineFunctionsWithMappings(sourcetype, state.destFormat, state.manualFormat, reductionToggles, allowCodeFunctions, aiMappings, aiParseFunctions, state.sampleEvents, state.ngsiemParser);
 
   return {
     output: 'default',
@@ -7965,7 +8263,7 @@ export function lintPack(
   allowCodeFunctions = true, aiMappings?: AiMappingInput | null, aiParseFunctions?: PipelineFunction[] | null,
 ): ContractLintFinding[] {
   const canonical = canonicalizeSourcetype(sourcetype);
-  const functions = buildPipelineFunctionsWithMappings(canonical, state.destFormat, state.manualFormat, reductionToggles, allowCodeFunctions, aiMappings, aiParseFunctions, state.sampleEvents);
+  const functions = buildPipelineFunctionsWithMappings(canonical, state.destFormat, state.manualFormat, reductionToggles, allowCodeFunctions, aiMappings, aiParseFunctions, state.sampleEvents, state.ngsiemParser);
   const parseFns = sliceParseFunctions(functions);
   const coverage = checkExtractionCoverage(parseFns, state.sampleEvents || '');
   // On the GOLDEN path, the mapping stage reads canonical names the shared spec
@@ -8005,6 +8303,7 @@ function buildPipelineFunctionsWithMappings(
   aiMappings?: AiMappingInput | null,
   aiParseFunctions?: PipelineFunction[] | null,
   sampleEvents?: string,
+  ngsiemParser?: NgsiemParser | null,
 ): PipelineFunction[] {
   const formatLabel = formatLabelShort(destFormat, manualFormat);
   const functions: PipelineFunction[] = [];
@@ -8091,7 +8390,7 @@ function buildPipelineFunctionsWithMappings(
     const rawTagStep = flagFunctions.length > 0 ? '3' : '2';
     functions.push({ id: 'comment', conf: { comment: `--- STEP ${rawTagStep}: Minimal OCSF envelope + raw-fidelity tag (no field mapping) ---` } });
     functions.push(...buildOcsfEnvelopeHeader(sourcetype, dataClass));
-    functions.push(...buildRawFidelityTagFunctions());
+    functions.push(...nextGenTagFunctions(destFormat, ngsiemParser));
     return withNextGenRawRestore(functions);
   }
 
@@ -8219,16 +8518,50 @@ export function buildPack(stateRaw: WizardState, sourcetype: string, reductionTo
     : lintPack(state, sourcetype, reductionToggles, allowCodeFunctions, aiMappings, aiParseFunctions);
   const xsiamResolution = state.destFormat === 'xsiam' ? resolveXsiamForBuild(canonicalizeSourcetype(sourcetype), state.sampleEvents) : null;
 
+  // "Optimize, but stay parser-safe": a second pipeline whose _raw is rewritten ONLY by
+  // buildUsageOptimizationFunctions, built only when its plan verified. Its functions go LAST so every
+  // other function still reads the original line.
+  const usage = computeUsagePack(state, sourcetype);
+  let usageOptimized: {
+    pipelineId: string; pipelineConf: typeof pipelineConf; pipelineYml: string;
+    files: { path: string; text: string }[];
+  } | null = null;
+  if (usage && usage.verified) {
+    const optId = usageOptimizedPipelineId(pipelineId);
+    const optConf = {
+      ...pipelineConf,
+      description: `${pipelineConf.description} (usage optimized: _raw keeps only what consumers, the TA or the parser read)`,
+      functions: [
+        ...pipelineConf.functions,
+        ...usage.functions.map(f => {
+          const entry: Record<string, unknown> = { id: f.id, filter: f.filter || 'true', conf: f.conf, disabled: false };
+          if (f.description) entry.description = f.description;
+          return entry as (typeof pipelineConf.functions)[number];
+        }),
+      ],
+    };
+    const optYml = JSON.stringify(optConf, null, 2);
+    usageOptimized = {
+      pipelineId: optId, pipelineConf: optConf, pipelineYml: optYml,
+      files: [{ path: `default/pipelines/${optId}/conf.yml`, text: optYml }],
+    };
+  }
+  const routePipelineId = usageOptimized && state.usageOptimization?.select === 'optimized' ? usageOptimized.pipelineId : pipelineId;
+
   return {
     packId,
     pipelineId,
     sampleId,
     packageJson: buildPackageJson(state, sourcetype, state.destFormat),
-    routeYml: buildRouteYml(state, sourcetype),
+    routeYml: buildRouteYml(state, sourcetype, routePipelineId),
+    usageOptimized,
+    usagePlan: usage ? { verified: usage.verified, reason: usage.reason, plan: usage.plan, verification: usage.verification, blockers: usage.blockers } : null,
     pipelineYml: JSON.stringify(pipelineConf, null, 2),
     pipelineConf,
     samplesYml: buildSamplesYml(getSampleName(sourcetype), sampleEvents.length, sampleData.length, sampleId),
     sampleData: sampleEvents,
+    // Spec 299: the "Optimized for how this data is used" section is appended by the caller
+    // (`withUsageReadme`, src/usage-readme.ts) — kept out of here so the background bundle stays small.
     readme: buildReadme(state, sourcetype, enabledOptions, disabledOptions, pipelineId, allowCodeFunctions),
     contractFindings,
     breakerYml: xsiamResolution ? buildXsiamBreakerYml(xsiamResolution.breakerRulesets) : null,

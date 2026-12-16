@@ -79,6 +79,13 @@ body {
   margin-bottom: 4px;
 }
 
+.sanitizer-build {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
 .hero-subtitle {
   font-size: 13px;
   color: #595959;
@@ -680,6 +687,10 @@ main {
 .type-badge.type-outpost {
   background: #f0f0f0;
   color: #595959;
+}
+.type-badge.type-user-choice {
+  background: #f9f0ff;
+  color: #531dab;
 }
 
 .tile.tile-custom {
@@ -5806,3 +5817,6 @@ button.batch-score-visualizer { background: none; border: none; padding: 0; curs
 .demo-dest-footer .demo-src-scroll { max-height: 32vh; overflow-y: auto; }
 .demo-dest-footer .demo-route-summary { margin-top: 8px; }
 .demo-dest-footer .nav { position: static; margin-top: 8px; border-top: 0; box-shadow: none; }
+/* The reasons of a stage that decides the overall score (Splunk TA, NG SIEM, Splunk CSV). */
+.sr-overall-why { margin: 10px 0 0; padding: 10px 14px 10px 30px; background: #f6ffed; border: 1px solid #d9f7be; border-radius: 8px; font-size: 12.5px; line-height: 1.5; color: #434343; }
+.sr-overall-why li + li { margin-top: 3px; }

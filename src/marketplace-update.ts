@@ -15,6 +15,8 @@
 //
 // Kept free of imports so it is testable without a DOM and pulls nothing into a chunk.
 
+import { LITE } from './build-flavor';
+
 export const MARKETPLACE_HOST = 'marketplace.cribl.io';
 export const MARKETPLACE_CATALOG_PATH = '/api/v1/apps/dispensary';
 
@@ -107,6 +109,7 @@ export async function checkMarketplaceUpdate(opts: {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<MarketplaceUpdate | null> {
+  if (LITE) return null; // no proxy to the Marketplace in Lite
   const f = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
   if (!f) return null;
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;

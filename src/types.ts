@@ -11,7 +11,7 @@ export type SourceMode = '' | 'upload' | 'existing' | 'ai-generate' | 'paste' | 
 export type AsimSchemaFormat = `asim#${string}`;
 export type CimSchemaFormat = `cim#${string}`;
 export type OcsfSchemaFormat = `ocsf#${string}`;
-export type DestFormat = 'nextgen' | 'ocsf' | OcsfSchemaFormat | 'cef' | 'commonsecuritylog' | 'cim' | CimSchemaFormat | 'ecs' | 'asim' | AsimSchemaFormat | 'chronicle' | 'json' | 'xsiam' | 'passthrough' | 'raw_fields' | 'splunk_raw' | 'splunk_csv' | 'splunk_json' | 'elastic_raw' | 'elastic_json' | 'chronicle_raw' | 'sentinel' | 'manual';
+export type DestFormat = 'nextgen' | 'nextgen_parser' | 'ocsf' | OcsfSchemaFormat | 'cef' | 'commonsecuritylog' | 'cim' | CimSchemaFormat | 'ecs' | 'asim' | AsimSchemaFormat | 'chronicle' | 'json' | 'xsiam' | 'passthrough' | 'raw_fields' | 'splunk_raw' | 'splunk_ta' | 'splunk_csv' | 'splunk_json' | 'elastic_raw' | 'elastic_json' | 'chronicle_raw' | 'sentinel' | 'manual';
 
 export interface WizardState {
   packName: string;
@@ -39,6 +39,17 @@ export interface WizardState {
   // Selected Microsoft Sentinel table (e.g. 'CommonSecurityLog') for the
   // 'sentinel' pseudo-format — resolves to the concrete build destFormat. Optional.
   sentinelTable?: string;
+  // Destination config of the 'splunk_ta' format ("Splunk parses"): the chosen TA
+  // sourcetype, the index (pre-filled from the TA's eventtypes when they name
+  // exactly one — `eventtypeIndex` — and editable in the destination step; empty
+  // = no index set) and the TA's index-time keys the pack README lists.
+  // Shape = `SplunkTaDestConfig` (src/splunk-ta.ts). Optional.
+  // `files`/`appId`/`mode` carry the TA itself (only files readTa reads) so the wizard
+  // draft and the generated pack keep it; see `SplunkTaDraft` in src/splunk-ta.ts.
+  splunkTa?: { sourcetype: string; index?: string; indexTimeKeys: string[]; files?: { path: string; text: string }[]; appId?: string; mode?: string; filesOmitted?: boolean; source?: string; sourceFromEvent?: boolean; indexTimeOff?: string[] };
+  // CrowdStrike NG SIEM "Custom Parser" (`nextgen_parser`): the customer's parser.
+  // The pipeline reads only its literal tag assignments (routing hints). Optional.
+  ngsiemParser?: import('./ngsiem-parser').NgsiemParser | null;
   // Selected ASIM schema for the 'asim' format — a concrete build format
   // ('asim#authentication', 'asim#dns', …) or 'auto' to let the sourcetype/sample
   // data class decide. Optional (defaults to auto).
@@ -46,6 +57,28 @@ export interface WizardState {
   // Selected OCSF class for 'ocsf' / 'nextgen' — concrete `ocsf#network` /
   // `ocsf#endpoint` / `ocsf#cloud_audit`, or 'auto' from the data class.
   ocsfSchema?: string;
+  // "Optimize, but stay parser-safe" (splunk_ta / nextgen_parser cards only). `enabled` builds the
+  // extra `<base>_usage_optimized` pipeline when its plan verifies; `select` picks which one the
+  // route sends to (default: the original line). Shape = see src/usage-pack.ts.
+  usageOptimization?: {
+    enabled: boolean;
+    select?: 'original' | 'optimized';
+    refs?: import('./usage-references').UsageRefs[];
+    cleanup?: boolean;
+    keepEmptyVals?: boolean;
+    cleanupOnly?: boolean;
+    shape?: 'kvp' | 'json' | 'csv' | null;
+    delimiter?: string;
+    /** "name consumers in the README" (default off): only then does the README show titles. */
+    nameConsumers?: boolean;
+    /** Optional "GB/day for this source" → the README shows GB/day saved. */
+    gbPerDay?: number;
+    /** "What reads this data?" raw inputs (dropped files one by one + pastes). Browser state and the
+     *  wizard draft only: never AI, pools, score events or logs. `refs` is derived from these. */
+    inputs?: import('./usage-reads-step').UsageInputs;
+    /** "Nothing to add": no consumer content; the plan keeps what the TA / parser itself reads. */
+    nothingToAdd?: boolean;
+  };
 }
 
 export interface PackPayload {

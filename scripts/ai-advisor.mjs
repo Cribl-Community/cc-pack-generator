@@ -839,16 +839,28 @@ Generate precise field mappings. Each mapping's expression must read from the SO
   }
 }
 
-export async function handleAiParse(req, res) {
-  let body = '';
-  for await (const chunk of req) body += chunk;
+// Reference parsers (spec 295) reach the parse prompt as evidence, never as an
+// instruction: their own block, AFTER the operator guidance, never under its
+// header. Capped at `max` characters, cut at the last example boundary
+// (`\n# `) so no example is ever sent half-written (mid-JSON). Mirrored by
+// capParseExamples in src/golden-neighbours.ts (this file is pure Node and
+// cannot import the .ts) — tests/parse-examples-channel-test.mjs pins both.
+export const PARSE_EXAMPLES_MAX_CHARS = 8000;
+export function capParseExamples(examples, max = PARSE_EXAMPLES_MAX_CHARS) {
+  if (typeof examples !== 'string') return '';
+  const text = examples.trim();
+  if (!text) return '';
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max).lastIndexOf('\n# ');
+  if (cut <= 0) return '';
+  const kept = text.slice(0, cut);
+  // A header with no complete example left is no reference at all.
+  return kept.includes('\n# ') || kept.startsWith('# ') ? kept : '';
+}
 
-  try {
-    const { sourcetype, sampleSnippet, model, guidance } = JSON.parse(body);
-    // Optional per-request model override (used for the second-model retry when a
-    // stage stays below the golden threshold). Falls back to the default.
-    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : MODEL_ID;
-
+// The two prompts handleAiParse sends, built from the request body. Exported
+// so the prompt order (guidance before references) is testable offline.
+export function buildParsePrompts({ sourcetype, sampleSnippet, guidance, examples } = {}, maxExamples = PARSE_EXAMPLES_MAX_CHARS) {
     const systemPrompt = `You are an expert at building Cribl Stream pipeline parse functions. Given sample log events, generate the correct Cribl pipeline functions to extract structured fields from _raw.
 
 Return ONLY valid JSON with this shape:
@@ -904,13 +916,34 @@ Rules:
       ? `\n\nOPERATOR GUIDANCE (must honour unless it would break Cribl eval rules):
 ${guidance.trim()}\n`
       : '';
+    // Separate block, after the guidance: references are evidence the model may
+    // ignore; the guidance is an instruction and outranks them.
+    const cappedExamples = capParseExamples(examples, maxExamples);
+    const examplesContext = cappedExamples ? `\n\n${cappedExamples}\n` : '';
 
     const userPrompt = `Source type: ${sourcetype}
 
 Sample events (first lines from _raw):
 ${sampleSnippet}
-${parseRulesContext}${parseLookupsContext}${referenceContext}${extractionContext}${xsiamModelContext}${guidanceContext}
+${parseRulesContext}${parseLookupsContext}${referenceContext}${extractionContext}${xsiamModelContext}${guidanceContext}${examplesContext}
 Analyze the format and generate the minimal set of Cribl pipeline functions needed to parse these events into structured fields.`;
+    return { systemPrompt, userPrompt };
+}
+
+export async function handleAiParse(req, res) {
+  let body = '';
+  for await (const chunk of req) body += chunk;
+
+  try {
+    const { sourcetype, sampleSnippet, model, guidance, examples } = JSON.parse(body);
+    // Optional per-request model override (used for the second-model retry when a
+    // stage stays below the golden threshold). Falls back to the default.
+    const modelId = (typeof model === 'string' && model.trim()) ? model.trim() : MODEL_ID;
+    // Reference parsers (optional, spec 295): appended after the operator
+    // guidance, capped at 8000 chars at an example boundary; a non-string or
+    // empty value is ignored.
+    const { systemPrompt, userPrompt } = buildParsePrompts(
+      { sourcetype, sampleSnippet, guidance, examples: typeof examples === 'string' ? examples : '' }, 8000);
 
     // Salvage a {"functions":[...]} object from a model response that may be
     // wrapped in prose / markdown fences. Returns the parsed object with a real

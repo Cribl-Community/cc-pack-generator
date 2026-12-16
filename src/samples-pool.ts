@@ -40,6 +40,7 @@
  */
 
 import { ghReadPublicJson } from './github-rest';
+import { LITE } from './build-flavor';
 import { safeGetItem, safeRemoveItem, safeSetItem } from './safe-storage';
 import { aiSampleKeyToFile, type VendorSampleDoc } from './sample-library';
 
@@ -169,7 +170,7 @@ export function resetSamplesPoolCache(): void {
  * already do their key resolution via `sampleStoreKeys`.
  */
 export async function fetchPoolSample(key: string): Promise<VendorSampleDoc | null> {
-  if (!key) return null;
+  if (!key || LITE) return null;
   if (memo.has(key)) return memo.get(key) ?? null;
 
   const cached = readCache(key);

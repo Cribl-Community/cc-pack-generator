@@ -21,7 +21,7 @@ import type { DiscoveryIntake, DestinationColumn } from './discovery-intake';
 import { matchDestination, matchSource, normWords, type DestCandidate, type DestMatch, type MatchContext, type SourceCandidate, type SourceMatch } from './discovery-match';
 import { DEMO_MAX_FORMATS, DEMO_MAX_SOURCES } from './demo-flow';
 import { FLOW_FORMATS } from './flow-builder';
-import { DEMO_LAKE_RETENTION_DAYS, defaultLakeDatasetId, lakeDatasetDecision } from './lake-dataset';
+import { DEMO_LAKE_RETENTION_DAYS, defaultLakeDatasetId, lakeDatasetDecision, lakeStorageFormat } from './lake-dataset';
 import type { DiscoveryAliases, DiscoveryValidation } from './whiteboard/types';
 
 export interface SourceRow {
@@ -53,6 +53,8 @@ export interface LakeState {
   /** Whether this org has Cribl Lake (null while checking). */
   available: boolean | null;
   lakeIds: string[];
+  /** Listed datasets stored as Parquet (every other listed one is JSON). */
+  parquetIds?: string[];
   /** Datasets whose deletion has started (Lake deletes asynchronously). */
   deletingIds: string[];
   searchIds: string[];
@@ -81,7 +83,7 @@ export type ValidationAction =
   | { type: 'lake-id'; datasetId: string }
   | { type: 'lake-retention'; days: number }
   | { type: 'lake-dashboard'; on: boolean }
-  | { type: 'lake-status'; available: boolean; lakeIds: string[]; searchIds: string[]; deletingIds?: string[] };
+  | { type: 'lake-status'; available: boolean; lakeIds: string[]; searchIds: string[]; deletingIds?: string[]; parquetIds?: string[] };
 
 const uniq = (xs: string[]) => [...new Set(xs.filter(Boolean))];
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -162,7 +164,7 @@ export function reduceValidation(s: ValidationState, a: ValidationAction): Valid
     case 'lake-status': {
       // No Cribl Lake on this org: the Lake row is left out, with the reason on the row.
       const dests = a.available ? s.dests : s.dests.map(r => (isLakeRow(r) ? { ...r, leftOut: true } : r));
-      return { ...s, dests, lake: { ...s.lake, available: a.available, lakeIds: a.lakeIds, searchIds: a.searchIds, deletingIds: a.deletingIds || [] } };
+      return { ...s, dests, lake: { ...s.lake, available: a.available, lakeIds: a.lakeIds, searchIds: a.searchIds, deletingIds: a.deletingIds || [], parquetIds: a.parquetIds || [] } };
     }
   }
 }
@@ -176,6 +178,16 @@ export const lakeIncluded = (s: ValidationState): boolean => s.lake.available !=
  * the dashboard's parsers and KPI fields come from the source's own events, so that is
  * what has to land (spec R19).
  */
+export function lakeStorageNote(s: ValidationState): { text: string; warning: string | null } {
+  const wanted = lakeStorageFormat([lakeFormat(s)]);
+  const existing = s.lake.parquetIds?.includes(s.lake.datasetId) ? 'parquet' : 'json';
+  const d = lakeDatasetDecision(s.lake.datasetId, s.lake.retentionPeriodInDays, s.lake.lakeIds, s.lake.searchIds, s.lake.deletingIds, wanted, existing);
+  const text = wanted === 'parquet' ? 'Stored as Parquet — fields become columns' : 'Stored as JSON';
+  const warning = d.ok && d.formatMismatch === 'json'
+    ? `${s.lake.datasetId} already exists as JSON; fields will be stored as JSON. Pick a new id to store Parquet.` : null;
+  return { text, warning };
+}
+
 export function lakeFormat(s: ValidationState): 'ocsf' | 'raw_fields' | 'passthrough' {
   const picked = s.dests.filter(r => !r.leftOut && r.format && isLakeFormat(r.format))
     .sort((a, b) => Number(isLakeRow(b)) - Number(isLakeRow(a)))
@@ -214,7 +226,7 @@ export function validationBlockers(s: ValidationState): Blocker[] {
     const lakeRow = s.dests.find(r => isLakeRow(r) && !r.leftOut)!;
     if (s.lake.available === null) out.push({ rowKey: lakeRow.key, message: 'Checking Cribl Lake on this organization…' });
     else {
-      const d = lakeDatasetDecision(s.lake.datasetId, s.lake.retentionPeriodInDays, s.lake.lakeIds, s.lake.searchIds, s.lake.deletingIds);
+      const d = lakeDatasetDecision(s.lake.datasetId, s.lake.retentionPeriodInDays, s.lake.lakeIds, s.lake.searchIds, s.lake.deletingIds, 'json', 'json');
       if (!d.ok) out.push({ rowKey: lakeRow.key, message: `Cribl Lake dataset: ${d.message}` });
     }
   }

@@ -364,6 +364,7 @@ export function inferFromPipelineId(pipelineId: string): { sourcetype: string; d
   else if (destSuffix.startsWith('cim_')) destFormat = `cim#${destSuffix.slice('cim_'.length)}`;
   else if (destSuffix.startsWith('ocsf_')) destFormat = `ocsf#${destSuffix.slice('ocsf_'.length)}`;
   // NG SIEM no longer has an OCSF class: a legacy `nextgen_<class>` pipeline is `nextgen`.
-  else if (destSuffix.startsWith('nextgen_')) destFormat = 'nextgen';
+  // `nextgen_parser` is its own format (spec 298), not a legacy class shim.
+  else if (destSuffix.startsWith('nextgen_') && destSuffix !== 'nextgen_parser') destFormat = 'nextgen';
   return { sourcetype: m[1], destFormat };
 }

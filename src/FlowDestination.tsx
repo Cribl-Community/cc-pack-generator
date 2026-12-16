@@ -8,9 +8,16 @@ import {
   FLOW_SYSTEMS, flowFormatInfo, flowFormatOptimizable, flowSourceRules, flowHasOcsf, flowCounts, newPpOutput, ppOutputLabel, ppOutputSystem,
   ppChoices, ppChoiceFor, ppOutputPinned, ppBuildableSchemas, flowPackCheck, nextFreePackName, flowPackId, ppPackCheck, nextFreePpName, FLOW_ROUTE_FILTER,
   flowDestPickerGroups, flowStageToggle, flowStageSummary, ppPickerItems, OCSF_VALUE,
-  flowDestinationSetup, flowDestinationSetupHeading, flowBadgeFor,
+  flowDestinationSetup, flowDestinationSetupHeading, flowBadgeFor, flowIsBeta, FLOW_BETA_TITLE,
   type FlowPpState, type FlowSystem, type FlowExistingPack, type FlowModelPick,
 } from './flow-builder';
+import SplunkTaModal from './SplunkTaModal';
+import NgsiemParserModal from './NgsiemParserModal';
+import type { NgsiemParser } from './ngsiem-parser';
+import { taCardLines, TA_DELIVERY_NOTE, type TaSelection } from './splunk-ta-modal';
+import { USAGE_MODE_LABEL, USAGE_STEP_TITLE, usageModeAvailable } from './usage-reads-step';
+import { DeployTargetPicker } from './DeployTargetPicker';
+import type { DeployGroup, Health } from './deploy-target';
 import './FlowDestination.css';
 
 export interface FlowDestinationProps {
@@ -46,11 +53,29 @@ export interface FlowDestinationProps {
   /** Current picks, keyed by FlowModelPick.field. */
   modelValues?: Partial<Record<FlowModelPick['field'], string>>;
   onModel?: (field: FlowModelPick['field'], value: string) => void;
+  /** The TA chosen in the Splunk TA modal (files, sourcetype, index, card facts); drives the FROM YOUR TA card. */
+  ta?: TaSelection | null;
+  onTa?: (sel: TaSelection) => void;
+  /** The parser chosen in the Custom Parser modal (nextgen_parser). */
+  ngsiemParser?: NgsiemParser | null;
+  onNgsiemParser?: (p: NgsiemParser) => void;
+  /** "Optimize, but stay parser-safe" on splunk_ta / nextgen_parser cards (spec 299). */
+  usage?: { enabled: boolean; select?: 'original' | 'optimized' } | null;
+  onUsageMode?: (on: boolean) => void;
+  onUsageSelect?: (select: 'original' | 'optimized') => void;
 }
 
 export interface FlowPackBandProps {
   name: string;
   group: string;
+  groups: DeployGroup[];
+  health: Health;
+  criblAi: boolean;
+  onGroup: (id: string) => void;
+  /** The worker-group list is loading / failed to load (Retry reloads it). */
+  groupsLoading?: boolean;
+  groupsError?: string;
+  onRetryGroups?: () => void;
   /** Packs already on the group; the band warns when the name's ID is one of them. */
   existing: FlowExistingPack[];
   loading?: boolean;
@@ -71,6 +96,10 @@ function PackBand({ pack, editable }: { pack: FlowPackBandProps; editable: boole
   const ver = chk.existing?.version ? ` v${chk.existing.version}` : '';
   return (
     <div className="fd-pack-band">
+      {editable && (
+        <DeployTargetPicker groups={pack.groups} health={pack.health} criblAi={pack.criblAi} value={pack.group} onChange={pack.onGroup}
+          loading={pack.groupsLoading} error={pack.groupsError} onRetry={pack.onRetryGroups} />
+      )}
       <div className="pk-row">
         <div className="pk-name">
           <label htmlFor="fd-pack-name">Pack name</label>
@@ -86,9 +115,7 @@ function PackBand({ pack, editable }: { pack: FlowPackBandProps; editable: boole
       </div>
       {editable && (pack.loading ? (
         <div className="pk-note">Checking packs on <code>{pack.group}</code>…</div>
-      ) : !chk.id ? null : !chk.existing ? (
-        <div className="pk-note ok">✓ New pack on <code>{pack.group}</code></div>
-      ) : pack.overwrite ? (
+      ) : !chk.id || !chk.existing ? null : pack.overwrite ? (
         <div className="pk-note red" role="status">
           <span>Building will <b>overwrite</b> <code>{chk.id}</code>{ver} on <code>{pack.group}</code>.</span>
           <button type="button" className="pk-btn" onClick={() => pack.onOverwrite?.(false)}>Undo</button>
@@ -137,6 +164,11 @@ interface Wire { from: string; to: string; color: WireColor; pill?: string }
 const WIRE: Record<WireColor, string> = { teal: '#5cc9c9', violet: '#a78bfa', amber: '#e0b84a' };
 const STEP2 = 'Step 2 · after OCSF';
 
+/** The Beta pill for a format offered as Beta (flowIsBeta), or nothing. */
+export function BetaBadge({ fmt }: { fmt: string }) {
+  return flowIsBeta(fmt) ? <span className="fd-beta-badge" title={FLOW_BETA_TITLE}>Beta</span> : null;
+}
+
 /** A card's Recommended / Optimized badge (flowBadgeFor), or nothing. */
 function FlowBadge({ fmt, sourcetype, sampleEvents }: { fmt: string; sourcetype: string; sampleEvents?: string }) {
   const b = flowBadgeFor(fmt, sourcetype, sampleEvents);
@@ -170,6 +202,10 @@ export default function FlowDestination(p: FlowDestinationProps) {
   const [picker, setPicker] = useState<'dest' | 'pp' | null>(null);
   // Destinations ticked in the picker but not yet added (confirmed by the footer button).
   const [staged, setStaged] = useState<string[]>([]);
+  // false = closed; otherwise the step to open on (View mapping = 2, Replace TA / first pick = 1).
+  const [taModal, setTaModalRaw] = useState<false | 1 | 2>(false);
+  const setTaModal = (v: boolean | 1 | 2) => setTaModalRaw(v === true ? 1 : v);
+  const [ngModal, setNgModal] = useState(false);
   const closePicker = () => { setPicker(null); setStaged([]); };
   const rootRef = useRef<HTMLDivElement>(null);
   const cvRef = useRef<HTMLDivElement>(null);
@@ -205,6 +241,7 @@ export default function FlowDestination(p: FlowDestinationProps) {
           <div className={`ic ${info.ocsf ? 'ocsf' : info.group}`}>{info.ocsf ? '🗄️' : info.group === 'lake' ? '📦' : '📊'}</div>
           <div>
             <span className="name">{p.destOptions.find(o => o.value === fmt)?.label || info.label}</span>
+            <BetaBadge fmt={fmt} />
             {info.aiReady && <span className="fd-ai-badge">AI-ready</span>}
             {info.notAiReady && <span className="fd-raw-chip">Raw · not AI-ready</span>}
             <span className="kind">{info.ocsf ? 'Lake / storage · your hub copy' : info.group === 'lake' ? 'Lake / storage' : 'Analytics tool'}</span>
@@ -225,6 +262,26 @@ export default function FlowDestination(p: FlowDestinationProps) {
           );
         })()}
         <div className="what">{info.what}</div>
+        {fmt === 'splunk_ta' && p.ta && (() => {
+          const l = taCardLines({ name: p.ta.name, version: p.ta.version, sourcetype: p.ta.sourcetype, matched: p.ta.matched, total: p.ta.total, missingLookups: p.ta.missingLookups, mode: p.ta.mode });
+          return (
+            <div className="fd-ta-card">
+              <span className="fd-ai-badge">{l.badge}</span>
+              <div><b>{l.ta}</b></div>
+              <div>sourcetype <code>{l.sourcetype}</code></div>
+              <div>{l.mode}</div>
+              <div>{l.coverage}</div>
+              <div className="fd-ta-note">{p.ta.sourceFromEvent ? 'source: from each event (Windows channel)' : p.ta.source ? `source: ${p.ta.source}` : ''}</div>
+              <div className="fd-ta-note">{TA_DELIVERY_NOTE}</div>
+              {editable && (
+                <div>
+                  <button type="button" onClick={() => setTaModal(2)}>View mapping</button>
+                  <button type="button" onClick={() => setTaModal(1)}>Replace TA</button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {(() => {
           const setup = flowDestinationSetup(fmt, p.sourcetype, p.sampleEvents);
           if (!setup) return null;
@@ -266,6 +323,30 @@ export default function FlowDestination(p: FlowDestinationProps) {
           );
         })() : (
           <div className="fd-fixed-note">{info.fixedNote}</div>
+        )}
+        {usageModeAvailable(fmt) && (
+          <div className="opt fd-usage-opt">
+            <label className="fd-rule">
+              <input type="checkbox" checked={!!p.usage?.enabled} disabled={!editable}
+                onChange={e => p.onUsageMode?.(e.target.checked)} />
+              <span><b>{USAGE_MODE_LABEL}</b></span>
+            </label>
+            {p.usage?.enabled && (
+              <>
+                <div className="fd-seg-help">Adds the step <b>{USAGE_STEP_TITLE}</b>. A second pipeline keeps only what your dashboards, searches and the {fmt === 'splunk_ta' ? 'TA' : 'parser'} read, checked against the {fmt === 'splunk_ta' ? 'TA' : 'parser'}.</div>
+                <div role="radiogroup" aria-label={`${info.label} route`}>
+                  {(['original', 'optimized'] as const).map(v => (
+                    <label key={v} className="fd-rule">
+                      <input type="radio" name={`usage-select-${fmt}`} disabled={!editable}
+                        checked={(p.usage?.select === 'optimized' ? 'optimized' : 'original') === v}
+                        onChange={() => p.onUsageSelect?.(v)} />
+                      <span>{v === 'original' ? 'Route to the original pipeline (default)' : 'Route to the optimized pipeline'}</span>
+                    </label>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         )}
         {info.ocsf && (
           <div className="fd-raw-opt">
@@ -559,8 +640,8 @@ export default function FlowDestination(p: FlowDestinationProps) {
                                   return (
                                     <button key={v.value} type="button" className={`fd-family-opt${added ? ' added' : on ? ' on' : ''}`}
                                       disabled={added} aria-pressed={added || on} title={added ? 'Already on the canvas' : undefined}
-                                      onClick={() => setStaged(st => flowStageToggle(st, v.value, p.destFormats))}>
-                                      {v.label}<FlowBadge fmt={v.value} sourcetype={p.sourcetype} sampleEvents={p.sampleEvents} />
+                                      onClick={() => v.value === 'splunk_ta' && !on ? setTaModal(true) : v.value === 'nextgen_parser' && !on ? setNgModal(true) : setStaged(st => flowStageToggle(st, v.value, p.destFormats))}>
+                                      {v.label}<BetaBadge fmt={v.value} /><FlowBadge fmt={v.value} sourcetype={p.sourcetype} sampleEvents={p.sampleEvents} />
                                     </button>
                                   );
                                 })}
@@ -572,7 +653,7 @@ export default function FlowDestination(p: FlowDestinationProps) {
                                   const info = flowFormatInfo(v.value);
                                   return (
                                     <div key={v.value}>
-                                      <b>{info.label}</b>: {info.what}{p.destFormats.includes(v.value) ? ' (on canvas)' : ''}
+                                      <b>{info.label}</b><BetaBadge fmt={v.value} />: {info.what}{p.destFormats.includes(v.value) ? ' (on canvas)' : ''}
                                       {info.notAiReady && <span className="fd-raw-chip">Raw · not AI-ready</span>}
                                     </div>
                                   );
@@ -591,7 +672,7 @@ export default function FlowDestination(p: FlowDestinationProps) {
                           onClick={() => setStaged(st => flowStageToggle(st, item.value, p.destFormats))}>
                           <div className={`pic ${info.ocsf ? 'ocsf' : g.group}`}>{info.ocsf ? '🗄️' : g.group === 'lake' ? '📦' : '📊'}</div>
                           <div>
-                            <div className="pname">{item.label}<FlowBadge fmt={item.value} sourcetype={p.sourcetype} sampleEvents={p.sampleEvents} />{info.aiReady && <span className="fd-ai-badge">AI-ready</span>}{info.notAiReady && <span className="fd-raw-chip">Raw · not AI-ready</span>}</div>
+                            <div className="pname">{item.label}<BetaBadge fmt={item.value} /><FlowBadge fmt={item.value} sourcetype={p.sourcetype} sampleEvents={p.sampleEvents} />{info.aiReady && <span className="fd-ai-badge">AI-ready</span>}{info.notAiReady && <span className="fd-raw-chip">Raw · not AI-ready</span>}</div>
                             <div className="pwhat">{info.what} → {FLOW_SYSTEMS[info.system].name}</div>
                             {info.ocsf && <div className="fd-value-chips">{OCSF_VALUE.benefits.map(b => <span key={b.key} className={`fd-value-chip ${b.key}`}>{b.label}</span>)}</div>}
                           </div>
@@ -655,6 +736,34 @@ export default function FlowDestination(p: FlowDestinationProps) {
             </div>
           </div>
         </div>
+      )}
+      {/* After the picker on purpose: both use .fd-modal-bg (same z-index), so the later one is on top.
+          The picker stays open underneath and keeps its staged picks; Done stages splunk_ta into it.
+          Step 1 (Replace TA, or Splunk TA from the picker) starts from NO files: merging a new TA into the
+          old one would blend two TAs. Step 2 (View mapping) keeps the current files. */}
+      {ngModal && (
+        <NgsiemParserModal onClose={() => setNgModal(false)}
+          initial={p.ngsiemParser ?? null}
+          sampleLines={(p.sampleEvents || '').split('\n').filter(l => l.trim())}
+          onDone={parser => {
+            p.onNgsiemParser?.(parser);
+            setStaged(st => st.includes('nextgen_parser') ? st : flowStageToggle(st, 'nextgen_parser', p.destFormats));
+            setNgModal(false);
+          }} />
+      )}
+      {taModal && (
+        <SplunkTaModal onClose={() => setTaModal(false)}
+          initialFiles={taModal === 2 ? p.ta?.files : undefined} initialStep={p.ta?.files.length ? taModal : 1} initialSourcetype={p.ta?.sourcetype} sourceSourcetype={p.sourcetype}
+          initialSource={p.ta ? { source: p.ta.source, sourceFromEvent: p.ta.sourceFromEvent } : undefined}
+          initialIndexTimeOff={p.ta?.indexTimeOff}
+          initialMode={p.ta?.mode}
+          initialOutput={p.ta?.output}
+          sampleLines={(p.sampleEvents || '').split('\n').filter(l => l.trim())}
+          onDone={sel => {
+            p.onTa?.(sel);
+            if (!p.destFormats.includes('splunk_ta')) setStaged(st => st.includes('splunk_ta') ? st : flowStageToggle(st, 'splunk_ta', p.destFormats));
+            setTaModal(false);
+          }} />
       )}
     </div>
   );

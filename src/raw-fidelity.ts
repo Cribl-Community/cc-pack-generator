@@ -45,6 +45,23 @@ export function buildRawFidelityTagFunctions(): PipelineFunction[] {
   }];
 }
 
+/**
+ * NG-SIEM Custom Parser (`nextgen_parser`): the literal tag values the customer's
+ * parser assigns (`#Vendor := "paloalto"`) as the `__vendor`/`__product` routing
+ * hints. Runs AFTER buildRawFidelityTagFunctions so the parser's own value wins
+ * over the envelope-derived one. Writes only `__` fields (never billed, never
+ * removed by the NG-SIEM restore's `remove: ['*']`), so `_raw` is untouched.
+ * No hints → no function.
+ */
+export function buildParserRoutingHintFunctions(hints: { vendor?: string; product?: string } | null | undefined): PipelineFunction[] {
+  const add: { name: string; value: string }[] = [];
+  const lit = (v: string) => `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  if (hints?.vendor) add.push({ name: '__vendor', value: lit(hints.vendor) });
+  if (hints?.product) add.push({ name: '__product', value: lit(hints.product) });
+  if (!add.length) return [];
+  return [{ id: 'eval', description: 'NG-SIEM custom parser: routing hints from the parser\'s literal tag assignments', conf: { add } }];
+}
+
 // NG-SIEM raw fidelity: the connector's vendor parser reads only the HEC `event`,
 // so an event is right when its `_raw` is an ORIGINAL sample line, unchanged, and
 // nothing billable travels beside it. `_time` rides as the HEC `time`; `__*` never
@@ -59,7 +76,12 @@ export interface RawFidelityAudit {
   cap: number | null;
 }
 
-export function auditRawFidelity(rawEvents: string[], outputEvents: any[]): RawFidelityAudit {
+export function auditRawFidelity(
+  rawEvents: string[],
+  outputEvents: any[],
+  /** From `verifiedRewriteFor` (src/usage-pack.ts): a verified usage rewrite of an original line is not a break. */
+  verifiedRewrite?: ((line: string) => string) | null,
+): RawFidelityAudit {
   const none: RawFidelityAudit = { applicable: false, events: 0, faithful: 0, altered: 0, extraFields: [], cap: null };
   const evs = (outputEvents || []).filter(e => e && typeof e === 'object');
   // Both sides compare line-trimmed with blank lines dropped: indentation and
@@ -68,6 +90,11 @@ export function auditRawFidelity(rawEvents: string[], outputEvents: any[]): RawF
   const lines = (rawEvents || []).map(l => norm(String(l))).filter(Boolean);
   if (!evs.length || !lines.length) return none;
   const exact = new Set(lines);
+  if (verifiedRewrite) {
+    for (const l of (rawEvents || []).map(x => String(x)).filter(x => x.trim())) {
+      try { const r = norm(verifiedRewrite(l)); if (r) exact.add(r); } catch { /* an unrunnable rewrite is not accepted */ }
+    }
+  }
   // A multi-line event (Windows XML) may arrive as several newline-split sample
   // lines, so a MULTI-line _raw may match a run of whole consecutive lines. A
   // single line must be a whole sample event: one line cut out of a multi-line

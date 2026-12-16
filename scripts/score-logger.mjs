@@ -164,6 +164,23 @@ export function goldenVerdictFields(scoreData = {}) {
   };
 }
 
+// "Optimize, but stay parser-safe" (spec 299). Dashboards, searches and macros are customer
+// content: a score event carries COUNTS only — usage_consumers_read, usage_used_fields,
+// usage_dropped_keys, usage_blanked_columns, usage_bytes_saved_pct, usage_verified. Any other
+// `usage*` key, or one of these with a non-count value (text, array, object), is removed here, the
+// last door before the event leaves the app. No usage module is imported (content never reaches logs).
+const USAGE_COUNT_FIELDS = ['usage_consumers_read', 'usage_used_fields', 'usage_dropped_keys', 'usage_blanked_columns', 'usage_bytes_saved_pct'];
+export function usageCountFields(scoreData = {}) {
+  const out = {};
+  for (const k of Object.keys(scoreData || {})) if (/^usage/i.test(k)) out[k] = undefined;
+  for (const k of USAGE_COUNT_FIELDS) {
+    const v = scoreData?.[k];
+    if (v === null || (typeof v === 'number' && Number.isFinite(v))) out[k] = v;
+  }
+  if (typeof scoreData?.usage_verified === 'boolean') out.usage_verified = scoreData.usage_verified;
+  return out;
+}
+
 export async function logScore(scoreData, overrides = {}) {
   try {
     const event = {
@@ -171,6 +188,7 @@ export async function logScore(scoreData, overrides = {}) {
       event_type: 'pack_generator_score',
       source_sourcetype: scoreData.sourcetype || '',
       ...scoreData,
+      ...usageCountFields(scoreData),
       ...goldenVerdictFields(scoreData),
       // Routing keys off `sourcetype` — force it to the scoring value AFTER the
       // spread so it isn't clobbered by the source's own sourcetype (which is

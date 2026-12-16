@@ -20,6 +20,7 @@ import { createAsyncCache } from './batch-runtime';
 import { DEMO_EVENTS_PER_SEC, DEMO_LAKE_OUTPUT, DEMO_TERMINATOR_ID, demoNames, ocsfReplayLine, type DemoPlan } from './demo-flow';
 import { flowBuildFormat, flowFormatInfo, ppEffectiveFormat, ppOutputLabel, type FlowPpOutput } from './flow-builder';
 import { concretizeAsimFormat, concretizeCimFormat, concretizeOcsfFormat, getSampleName, isOcsfScoredFormat, sampleFingerprint } from './pack-builder';
+import { lakeStorageFormat, type LakeStorageFormat } from './lake-dataset';
 import { averageStageScores } from './pipeline-stages';
 import { postProcessSampleEvents } from './postprocess-builder';
 import type { DeployedPipelineRef as DeployedPipeline } from './quality-flow';
@@ -49,12 +50,65 @@ export interface DemoResult {
   message?: string;
 }
 
+/** A resolved demo sample: the events plus where they came from (spec 296 Part A).
+ *  `tier:'user'` = the board's own sample; `sourceMode`/`sanitised` feed the
+ *  un-sanitised-data guard (`aiSampleRefusal`) on every AI step. */
+export interface DemoResolvedSample {
+  events: string;
+  sourceMode?: string;
+  sanitised?: boolean;
+  tier?: string;
+}
+
+/** The board-sample store as the own-sample-first resolution sees it (injected, so it is testable). */
+export interface OwnSampleRecord {
+  events: unknown[];
+  meta: { sourceMode: string; sanitised: boolean; label: string };
+}
+
+const ownEventLine = (e: unknown): string =>
+  typeof e === 'string' ? e
+    : e && typeof e === 'object' && typeof (e as { _raw?: unknown })._raw === 'string' ? (e as { _raw: string })._raw
+      : JSON.stringify(e);
+
+/**
+ * The board's own sample comes first. When the store has one for `sourcetype`, it
+ * is used AS IS — never extended, never topped up by AI, and the reference path is
+ * not called. The log carries only the count and the label, never a line.
+ * Otherwise `reference()` runs (today's path) and its tier is kept.
+ */
+export async function resolveOwnSampleFirst(
+  sourcetype: string,
+  deps: {
+    loadOwn: (sourcetype: string) => Promise<OwnSampleRecord | null>;
+    reference: () => Promise<DemoResolvedSample>;
+    log: (m: string) => void;
+  },
+): Promise<DemoResolvedSample> {
+  let own: OwnSampleRecord | null = null;
+  try { own = await deps.loadOwn(sourcetype); } catch { own = null; }
+  const lines = own && Array.isArray(own.events) ? own.events.map(ownEventLine).filter(l => l.trim()) : [];
+  if (own && lines.length) {
+    deps.log(`  Using your own sample for ${sourcetype} (${lines.length} events, ${own.meta?.label || 'your sample'})`);
+    return { events: lines.join('\n'), sourceMode: own.meta?.sourceMode, sanitised: !!own.meta?.sanitised, tier: 'user' };
+  }
+  return deps.reference();
+}
+
+/** The demo's extraction cache key: an own sample and a reference sample with identical
+ *  events must never share a prepared extraction (the privacy guard differs). */
+export function demoExtractionCacheKey(sourcetype: string, sampleEvents: string, meta?: Omit<DemoResolvedSample, 'events'> | null): string {
+  const cacheKey = `${sourcetype}::${JSON.stringify(sampleFingerprint(sampleEvents))}::${meta?.tier || ''}::${meta?.sourceMode || ''}::${meta?.sanitised === undefined ? '' : String(meta.sanitised)}`;
+  return cacheKey;
+}
+
 export interface DemoDeployInput {
   group: string;
   plan: DemoPlan;
   sources: DemoSource[];
-  /** The demo's Cribl Lake dataset (routes to DEMO_LAKE_OUTPUT go there); `create` = a whiteboard's new dataset. */
-  lake: { datasetId: string; create?: { retentionPeriodInDays: number } } | null;
+  /** The demo's Cribl Lake dataset (routes to DEMO_LAKE_OUTPUT go there); `create` = a whiteboard's new dataset.
+   *  `format` = a picked EXISTING dataset's storage format (from the dataset list); it decides the output's. */
+  lake: { datasetId: string; create?: { retentionPeriodInDays: number }; format?: LakeStorageFormat } | null;
   reductionToggles: Record<string, boolean>;
   thresholds: { extraction: number; mapping: number; optimization: number };
   shareOn: boolean;
@@ -73,8 +127,9 @@ export interface DemoDeployDeps {
   };
   buildStagedPipeline: typeof buildStagedPipeline;
   resolveParseFunctions: typeof resolveParseFunctions;
-  /** A real reference sample, else AI-generated (App's resolveDemoSampleEvents). */
-  resolveSample(sourcetype: string, log: (m: string) => void): Promise<string>;
+  /** The board's own sample first, else a real reference sample, else AI-generated
+   *  (App's resolveDemoSampleEvents → resolveOwnSampleFirst). */
+  resolveSample(sourcetype: string, log: (m: string) => void): Promise<DemoResolvedSample>;
   /** The OCSF pipeline's live preview output (App's upstreamOcsfOutputEvents). */
   upstreamOcsfOutputEvents(upstream: DeployedPipeline, log: (m: string) => void): Promise<Record<string, unknown>[]>;
   buildPostProcessPacks(
@@ -111,6 +166,8 @@ export interface PreparedSource {
   aiParseFns: Awaited<ReturnType<typeof resolveParseFunctions>>['aiParseFns'];
   parsedFieldNames: string[];
   referenceLookups: Awaited<ReturnType<typeof fetchReferenceLookups>>;
+  /** The reference parsers (spec 295) the AI parse was asked with — feeds parse_examples. */
+  parseExamples?: Awaited<ReturnType<typeof resolveParseFunctions>>['parseExamples'];
 }
 
 export async function runDemoDeploy(input: DemoDeployInput, deps: DemoDeployDeps): Promise<DemoDeploySummary> {
@@ -142,21 +199,34 @@ export async function runDemoDeploy(input: DemoDeployInput, deps: DemoDeployDeps
   // Sample choice and extraction preparation are separate sealed stages.
   // Resolve the sample first so format/schema decisions cannot trigger parser
   // generation; resolve extraction later and cache it once per source sample.
-  const sampleCache = createAsyncCache<string, string>();
+  const sampleCache = createAsyncCache<string, DemoResolvedSample>();
   const extractionPrepCache = createAsyncCache<string, PreparedSource>();
-  const resolveSourceSample = (sourcetype: string, log: (m: string) => void) => {
-    const cached = sampleCache.getOrCreate(sourcetype, () => deps.resolveSample(sourcetype, log));
+  // Where each source's sample came from (tier / sourceMode / sanitised), never its lines.
+  const sampleMeta: Record<string, Omit<DemoResolvedSample, 'events'>> = {};
+  const resolveResolvedSample = async (sourcetype: string, log: (m: string) => void): Promise<DemoResolvedSample> => {
+    const cached = sampleCache.getOrCreate(sourcetype, async () => {
+      const r = await deps.resolveSample(sourcetype, log) as DemoResolvedSample | string;
+      // A string is the pre-296 shape (reference / AI) — no own-sample metadata.
+      return typeof r === 'string' ? { events: r } : r;
+    });
     if (cached.reused) log(`Reusing resolved ${sourcetype} sample.`);
-    return cached.value;
+    const r = await cached.value;
+    sampleMeta[sourcetype] = { sourceMode: r.sourceMode, sanitised: r.sanitised, tier: r.tier };
+    return r;
   };
+  const resolveSourceSample = async (sourcetype: string, log: (m: string) => void) => (await resolveResolvedSample(sourcetype, log)).events;
   const resolveSourceExtraction = (sourcetype: string, sampleEvents: string, log: (m: string) => void) => {
-    const cacheKey = `${sourcetype}::${JSON.stringify(sampleFingerprint(sampleEvents))}`;
+    const meta = sampleMeta[sourcetype];
+    const sourceMode = meta?.sourceMode;
+    const sanitised = meta?.sanitised;
+    const cacheKey = demoExtractionCacheKey(sourcetype, sampleEvents, meta);
     const cached = extractionPrepCache.getOrCreate(cacheKey, async () => {
       const [parseResult, referenceLookups] = await Promise.all([
-        deps.resolveParseFunctions({ sourcetype, sampleEvents, log, model: input.normalModel }),
+        deps.resolveParseFunctions({ sourcetype, sampleEvents, log, model: input.normalModel, sourceMode, sanitised }),
         deps.api.fetchReferenceLookups(sourcetype).catch(() => []),
       ]);
-      return { aiParseFns: parseResult.aiParseFns, parsedFieldNames: parseResult.parsedFieldNames, referenceLookups };
+      return { aiParseFns: parseResult.aiParseFns, parsedFieldNames: parseResult.parsedFieldNames, referenceLookups,
+        ...(parseResult.parseExamples ? { parseExamples: parseResult.parseExamples } : {}) };
     });
     if (cached.reused) log(`Reusing prepared ${sourcetype} extraction and lookups.`);
     return cached.value;
@@ -242,6 +312,10 @@ export async function runDemoDeploy(input: DemoDeployInput, deps: DemoDeployDeps
           allFormats: pk.pipelines.map(x => x.fmt),
           allowCode: src?.allowCodeFunctions, log: dlog, logScore: deps.logScore,
           preparedParseFns: prep.aiParseFns?.functions,
+          preparedParseExamples: prep.parseExamples,
+          // Where the sample came from: the privacy guard + score events read these
+          // (score events carry only the tier, e.g. sample_tier:'user' — never lines or labels).
+          sampleTier: sampleMeta[st]?.tier, sampleSourceMode: sampleMeta[st]?.sourceMode, sampleSanitised: sampleMeta[st]?.sanitised,
           onStage: (r) => patchResult(ri, { phase: r.stage === 'optimization' ? 'scoring' : 'building', message: `${r.stage}: ${r.score ?? 'n/a'}` }),
         });
         if (!out) {
@@ -335,13 +409,27 @@ export async function runDemoDeploy(input: DemoDeployInput, deps: DemoDeployDeps
   let lakeOutputId: string | null = null;
   if (plan.routes.some(r => r.output === DEMO_LAKE_OUTPUT) && input.lake) {
     const { datasetId, create } = input.lake;
+    // Spec 296 Part C: the main-pack formats whose cells route to the Lake decide the format
+    // the dataset WANTS; the dataset's OWN format (Lake cannot change it) decides the output's.
+    const lakeFormats = [...new Set(plan.routes
+      .filter(r => r.kind === 'main' && r.output === DEMO_LAKE_OUTPUT && built.has(`${r.sourcetype}::${r.target}`))
+      .map(r => r.target))];
+    const wanted = lakeStorageFormat(lakeFormats);
+    let storageFormat: LakeStorageFormat;
     if (create) {
-      dlog(`Ensuring Cribl Lake dataset "${datasetId}" (${create.retentionPeriodInDays} days)…`);
-      const ds = await deps.api.ensureLakeDataset(datasetId, create.retentionPeriodInDays);
+      dlog(`Ensuring Cribl Lake dataset "${datasetId}" (${create.retentionPeriodInDays} days, ${wanted})…`);
+      const ds = await deps.api.ensureLakeDataset(datasetId, create.retentionPeriodInDays, wanted);
+      storageFormat = ds.format === 'parquet' || ds.format === 'json' ? ds.format : wanted;
       dlog(ds.created ? `✓ Lake dataset ${ds.id} created` : `✓ Lake dataset ${ds.id} already exists — reused, not changed`);
+    } else {
+      // A hand-picked existing dataset is never created or changed: its listed format wins
+      // (Lake omits it on older datasets, which are JSON).
+      storageFormat = input.lake.format === 'parquet' ? 'parquet' : 'json';
     }
-    dlog(`Ensuring Cribl Lake output → dataset "${datasetId}"…`);
-    lakeOutputId = await deps.api.ensureLakeOutput(group, datasetId);
+    if (storageFormat !== wanted) dlog(`  The dataset "${datasetId}" is stored as ${storageFormat}; the board would want ${wanted}. Using ${storageFormat} (a Lake dataset's format cannot change).`);
+    dlog(`Lake storage format: ${storageFormat}`);
+    dlog(`Ensuring Cribl Lake output → dataset "${datasetId}" (${storageFormat})…`);
+    lakeOutputId = await deps.api.ensureLakeOutput(group, datasetId, storageFormat);
     dlog(`✓ Lake output: ${lakeOutputId}`);
   }
 

@@ -14,6 +14,7 @@ import {
   scoreAuthoritative,
 } from './pack-builder';
 import { aiSampleSnippet } from './sample-sanitise';
+import { usageRewriteFor, type UsageDecision } from './usage-pack';
 import { resolveSentinelTable } from './sentinel-knowledge';
 import type { DestFormat, WizardState } from './types';
 
@@ -160,12 +161,17 @@ export async function generateBestPack(opts: GenerateBestPackOptions): Promise<G
 
 // The authoritative score is deterministic value coverage whenever the live
 // preview supplies enough data. AI findings remain advisory.
+// `usage` (spec 299) is the pipeline being scored + the build's usage decision, passed explicitly by
+// the caller: the raw-fidelity exception applies only when that id is `<base>_usage_optimized`.
 export function applyDeterministicScore(
   report: ValidationReport,
   dependencies: { scoreAuthoritative: typeof scoreAuthoritative } = { scoreAuthoritative },
+  usage?: { pipelineId: string; decision: UsageDecision | null | undefined } | null,
 ): ValidationReport {
   if (!report?.outputSample || report.outputSample.length === 0) return { ...report, scoreSource: 'ai' };
+  const verifiedRewrite = usage ? usageRewriteFor(usage.pipelineId, usage.decision) : null;
   const auth = dependencies.scoreAuthoritative({
+    ...(verifiedRewrite ? { verifiedRewrite } : {}),
     destFormat: report.destFormat,
     sourcetype: (report as ValidationReport & { sourcetype?: string }).sourcetype,
     rawSampleKeys: report.sampleKeys || [],

@@ -14,6 +14,7 @@
  * built by a caller, so the list cannot disagree with the board.
  */
 import { kvSafeSegment, parseKvJson } from './golden-kv';
+import { idPart } from './demo-flow-ids';
 import { getRunMode } from './run-mode';
 import { safeGetItem, safeRemoveItem, safeSetItemDurable } from './safe-storage';
 import { boardSketch, boardSummary, emptyMeet, intakeFingerprint } from './whiteboard/board-model';
@@ -180,10 +181,89 @@ export async function deleteBoard(id: string): Promise<SaveResult> {
     if (!listed.ok) return listed;
     if (storeInKv()) { await kvDelete(KV.doc(id)); await kvDelete(KV.arch(id)); }
     else { safeRemoveItem(LOCAL.doc(id)); safeRemoveItem(LOCAL.arch(id)); }
+    await deleteBoardSamples(id);
     return { ok: true };
   } catch (err) {
     return { ok: false, reason: 'kv-error', message: err instanceof Error ? err.message : 'App KV delete failed' };
   }
+}
+
+// --- a board's own demo samples (events stay here, never on the DemoSeed) ----
+
+export const BOARD_SAMPLE_MAX_BYTES = 90 * 1024;
+
+export type BoardSampleMeta = { sourceMode: 'paste' | 'upload' | 'existing' | 'live-capture'; sanitised: boolean; label: string };
+export type BoardSampleResult =
+  | { ok: true; kept: number; total: number }
+  | { ok: false; reason: 'too-large' | 'unavailable' | 'kv-error'; message: string };
+export interface BoardSample { events: unknown[]; meta: BoardSampleMeta; kept: number; total: number }
+
+const sampleKey = (id: string, st: string) => `whiteboards/${kvSafeSegment(id)}/samples/${idPart(st)}`;
+const sampleLocal = (id: string, st: string) => `pg:whiteboards:${id}:samples:${idPart(st)}`;
+const sampleIdxKey = (id: string) => `whiteboards/${kvSafeSegment(id)}/samples/_index`;
+const sampleIdxLocal = (id: string) => `pg:whiteboards:${id}:samples:_index`;
+
+const byteLen = (s: string) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length);
+
+export async function saveBoardSample(boardId: string, st: string, events: unknown[], meta: BoardSampleMeta): Promise<BoardSampleResult> {
+  const total = events.length;
+  const kept: unknown[] = [];
+  const envelope = (evs: unknown[]) => JSON.stringify({ events: evs, meta, kept: evs.length, total });
+  for (const ev of events) {
+    if (byteLen(envelope([...kept, ev])) > BOARD_SAMPLE_MAX_BYTES) break;
+    kept.push(ev);
+  }
+  if (kept.length === 0 && total > 0) return { ok: false, reason: 'too-large', message: 'The first event alone is over the demo sample limit.' };
+  const saved = await write(sampleKey(boardId, st), sampleLocal(boardId, st), envelope(kept));
+  if (!saved.ok) return saved;
+  try {
+    const cur = await read(sampleIdxKey(boardId), sampleIdxLocal(boardId));
+    const list: string[] = Array.isArray(cur?.sts) ? cur.sts : [];
+    const key = idPart(st);
+    if (!list.includes(key)) {
+      const idx = await write(sampleIdxKey(boardId), sampleIdxLocal(boardId), JSON.stringify({ sts: [...list, key] }));
+      if (!idx.ok) return idx;
+    }
+  } catch (err) {
+    return { ok: false, reason: 'kv-error', message: err instanceof Error ? err.message : 'App KV write failed' };
+  }
+  return { ok: true, kept: kept.length, total };
+}
+
+export async function loadBoardSample(boardId: string, st: string): Promise<BoardSample | null> {
+  try {
+    const v = await read(sampleKey(boardId, st), sampleLocal(boardId, st));
+    return v && Array.isArray(v.events) ? (v as BoardSample) : null;
+  } catch { return null; }
+}
+
+/** "Use reference instead": removes ONE sourcetype's own sample and its index entry. */
+export async function deleteBoardSample(boardId: string, st: string): Promise<SaveResult> {
+  try {
+    if (storeInKv()) await kvDelete(sampleKey(boardId, st)); else safeRemoveItem(sampleLocal(boardId, st));
+    const cur = await read(sampleIdxKey(boardId), sampleIdxLocal(boardId));
+    const list: string[] = Array.isArray(cur?.sts) ? cur.sts : [];
+    const key = idPart(st);
+    if (list.includes(key)) {
+      const idx = await write(sampleIdxKey(boardId), sampleIdxLocal(boardId), JSON.stringify({ sts: list.filter(k => k !== key) }));
+      if (!idx.ok) return idx;
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: 'kv-error', message: err instanceof Error ? err.message : 'App KV delete failed' };
+  }
+}
+
+export async function deleteBoardSamples(boardId: string): Promise<void> {
+  try {
+    const cur = await read(sampleIdxKey(boardId), sampleIdxLocal(boardId));
+    const list: string[] = Array.isArray(cur?.sts) ? cur.sts : [];
+    for (const key of list) {
+      if (storeInKv()) await kvDelete(`whiteboards/${kvSafeSegment(boardId)}/samples/${key}`);
+      else safeRemoveItem(`pg:whiteboards:${boardId}:samples:${key}`);
+    }
+    if (storeInKv()) await kvDelete(sampleIdxKey(boardId)); else safeRemoveItem(sampleIdxLocal(boardId));
+  } catch { /* best effort: the board itself is already gone */ }
 }
 
 // --- the Architecture drawing ------------------------------------------------

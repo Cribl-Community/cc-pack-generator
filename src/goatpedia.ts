@@ -46,8 +46,41 @@ export interface LogSample extends ParseInput {
   noise?: string[];
 }
 export interface Cve {
-  id: string; cvss?: number; title?: string; scope?: string; affected?: string;
+  id: string; year?: number; cvss?: number; title?: string; scope?: string; affected?: string;
   fixed?: string; detect?: string; avoid?: string; kev?: boolean;
+}
+export type CveSort = 'recent' | 'critical';
+export const CVE_SORTS: readonly { key: CveSort; label: string }[] = [
+  { key: 'recent', label: 'Most recent' },
+  { key: 'critical', label: 'Most critical' },
+];
+export const DEFAULT_CVE_SORT: CveSort = 'recent';
+
+export function cveYear(c: Cve): number {
+  const y: unknown = c.year;
+  if (typeof y === 'number' && Number.isInteger(y) && y > 0) return y;
+  const m = /^CVE-(\d{4})-\d+$/i.exec(String(c.id ?? ''));
+  return m ? Number(m[1]) : 0;
+}
+function cveSeq(c: Cve): number {
+  const id = String(c.id ?? '');
+  if (!/^CVE-/i.test(id)) return 0;
+  const n = Number(id.split('-')[2]);
+  return Number.isFinite(n) ? n : 0;
+}
+function cveScore(c: Cve): number {
+  return typeof c.cvss === 'number' && Number.isFinite(c.cvss) ? c.cvss : -Infinity;
+}
+export function sortCves(cves: readonly Cve[] | undefined, by: CveSort): Cve[] {
+  if (!cves) return [];
+  const idCmp = (a: Cve, b: Cve) => (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+  const num = (a: number, b: number) => (a === b ? 0 : a > b ? -1 : 1); // descending
+  const kev = (a: Cve, b: Cve) => num(a.kev === true ? 1 : 0, b.kev === true ? 1 : 0);
+  return [...cves].sort((a, b) =>
+    by === 'critical'
+      ? num(cveScore(a), cveScore(b)) || kev(a, b) || num(cveYear(a), cveYear(b)) || num(cveSeq(a), cveSeq(b)) || idCmp(a, b)
+      : num(cveYear(a), cveYear(b)) || num(cveSeq(a), cveSeq(b)) || num(cveScore(a), cveScore(b)) || idCmp(a, b),
+  );
 }
 export interface Detection {
   title: string; severity: string; signals: string[]; why: string; kql: string; mitre?: string[];
@@ -168,7 +201,14 @@ export function pageButtons(page: number, pages: number): (number | null)[] {
 const WEIGHT: Record<string, number> = { name: 10, sourcetype: 8, cve: 8, vendor: 6, category: 5, tag: 3, text: 1 };
 
 function sortName(a: SearchHit, b: SearchHit): number {
-  return a.e.status === b.e.status ? a.e.name.localeCompare(b.e.name) : a.e.status === 'full' ? -1 : 1;
+  const ra = tier(a.e), rb = tier(b.e);
+  return ra === rb ? a.e.name.localeCompare(b.e.name) : ra - rb;
+}
+
+/** full, then stub, then unreviewed (AI drafts), whatever the score. */
+function tier(e: Entry): number {
+  const s = e.status as string;
+  return s === 'full' ? 0 : s === 'unreviewed' ? 2 : 1;
 }
 
 /** Every word must match. A full article ranks above a stub when the scores tie. */
@@ -202,7 +242,7 @@ export function search(entries: Entry[], categories: Record<string, Category>, q
     }
     if (all) out.push({ e, score: score + (e.status === 'full' ? 2 : 0) });
   }
-  return out.sort((a, b) => b.score - a.score || sortName(a, b));
+  return out.sort((a, b) => (tier(a.e) === 2 ? 1 : 0) - (tier(b.e) === 2 ? 1 : 0) || b.score - a.score || sortName(a, b));
 }
 
 const SLOTS: Record<string, [number, number]> = {

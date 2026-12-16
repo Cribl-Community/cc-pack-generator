@@ -68,6 +68,11 @@ export function classifyXsiamSampleFormat(sampleEvents?: string | null): string 
   return 'text';
 }
 
+/** The destination screen's message for a sample that is not the format XSIAM requires. Shared with the demo sample popup. */
+export function xsiamRequiredFormatMessage(required: string, detected: string | null): string {
+  return `Required ${required.toUpperCase()} · current sample is ${(detected || 'unknown').toUpperCase()}`;
+}
+
 export function xsiamFormatsMatch(required: string, detected: string): boolean {
   return String(required || '').trim().toLowerCase() === String(detected || '').trim().toLowerCase();
 }
